@@ -123,7 +123,7 @@ var ruMsgs = Messages{
 	RebootNotice:        "⚠️ Рекомендуется перезагрузить сервер (команда 'reboot') для применения изменений ядра и BBR.",
 	InvalidSelection:    "Некорректный выбор. Введите номера из меню (например, 1-4,7), 'all' или 0 для выхода.",
 	SSHPortApplyFailed:  "Не удалось применить новый порт SSH, используется текущий порт",
-	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 3:127.0.0.1:3 root@<IP>).",
+	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3 и закрыта в UFW снаружи. Используйте SSH-туннель (ssh -L 3:127.0.0.1:3 root@<IP>) или настройте SSL/TLS и порт в панели.",
 }
 
 var enMsgs = Messages{
@@ -176,7 +176,7 @@ var enMsgs = Messages{
 	RebootNotice:        "⚠️ It is recommended to reboot the server ('reboot' command) to apply kernel and BBR changes.",
 	InvalidSelection:    "Invalid selection. Enter menu numbers (e.g., 1-4,7), 'all', or 0 to exit.",
 	SSHPortApplyFailed:  "Failed to apply new SSH port, keeping current port",
-	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 3:127.0.0.1:3 root@<IP>) to protect credentials.",
+	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3 and is kept closed in UFW. Use an SSH tunnel (ssh -L 3:127.0.0.1:3 root@<IP>) or configure SSL/TLS before exposing it.",
 }
 
 var T Messages
@@ -462,6 +462,10 @@ func main() {
 	if configureUFWChoice || enableBBRChoice || install3xUI || installTelemtChoice {
 		// Оптимизация conntrack, если модуль активен (UFW, Docker, Wireguard, nat)
 		tuneConntrack()
+	}
+
+	if configureUFWChoice || enableBBRChoice || install3xUI || installTelemtChoice || installFail2BanChoice || installWarpWatchdogChoice {
+		configureJournald()
 	}
 
 	ip := getIP()
@@ -858,10 +862,8 @@ func tuneConntrack() {
 		return
 	}
 
-	targetMax := curMax
-	if curMax < 65536 {
-		targetMax = 65536
-	}
+	memData, _ := os.ReadFile("/proc/meminfo")
+	targetMax := parseOptimalConntrackMax(string(memData), curMax)
 
 	hashsize := targetMax / 4
 
@@ -923,7 +925,6 @@ func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
 		_ = run("ufw", "allow", "443", "comment", "VPN")
 	}
 	if allow3xUI {
-		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
 		_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
 	}
 	if allowTelemt {
@@ -931,6 +932,7 @@ func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
 	}
 	_ = run("ufw", "deny", "9000", "comment", "nginx")
 	_ = run("ufw", "deny", "40000", "comment", "warp")
+	_ = run("ufw", "deny", "out", "to", "169.254.0.0/16", "comment", "anti-ssrf-metadata")
 	if err := run("ufw", "--force", "enable"); err != nil {
 		log.Printf("⚠️ Failed to enable UFW: %v\n", err)
 		return
@@ -1106,6 +1108,19 @@ func getOptimalTCPBufferMax() int {
 	return parseOptimalTCPBuffer(string(data))
 }
 
+func configureJournald() {
+	if err := os.MkdirAll("/etc/systemd/journald.conf.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/systemd/journald.conf.d: %v\n", err)
+		return
+	}
+	cfg := "[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=7day\n"
+	if err := os.WriteFile("/etc/systemd/journald.conf.d/99-fast-vps.conf", []byte(cfg), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/systemd/journald.conf.d/99-fast-vps.conf: %v\n", err)
+		return
+	}
+	_ = run("systemctl", "restart", "systemd-journald")
+}
+
 func enableBBR() {
 	if err := run("modprobe", "tcp_bbr"); err != nil {
 		log.Printf("⚠️ modprobe tcp_bbr failed (kernel may lack tcp_bbr or run inside container): %v\n", err)
@@ -1117,15 +1132,20 @@ func enableBBR() {
 
 	maxBuf := getOptimalTCPBufferMax()
 
-	sysctlSettings := fmt.Sprintf(`# Network BBR, BDP & TFO Optimizations
+	sysctlSettings := fmt.Sprintf(`# Network BBR, BDP, UDP & TFO Optimizations
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_fastopen = 3
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
 net.core.rmem_max = %d
 net.core.wmem_max = %d
+net.core.netdev_max_backlog = 16384
 net.ipv4.tcp_rmem = 4096 87380 %d
 net.ipv4.tcp_wmem = 4096 65536 %d
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
 
 # Socket reuse and connection queues
 net.ipv4.tcp_timestamps = 1

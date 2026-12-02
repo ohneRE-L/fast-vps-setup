@@ -572,3 +572,26 @@ func TestOptimalTCPBufferMax(t *testing.T) {
 		})
 	}
 }
+
+func TestOptimalConntrackMax(t *testing.T) {
+	tests := []struct {
+		name    string
+		meminfo string
+		curMax  int
+		want    int
+	}{
+		{"512MB RAM raises to 65536", "MemTotal: 524288 kB\n", 16384, 65536},
+		{"2GB RAM raises to 131072", "MemTotal: 2097152 kB\n", 65536, 131072},
+		{"4GB RAM raises to 262144", "MemTotal: 4194304 kB\n", 65536, 262144},
+		{"preserves higher kernel curMax", "MemTotal: 2097152 kB\n", 524288, 524288},
+		{"corrupt meminfo falls back to 65536", "garbage", 32768, 65536},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseOptimalConntrackMax(tt.meminfo, tt.curMax); got != tt.want {
+				t.Fatalf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

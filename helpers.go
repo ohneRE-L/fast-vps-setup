@@ -499,7 +499,7 @@ func isValidScriptContent(data []byte) bool {
 	return len(trimmed) > 0 && bytes.HasPrefix(trimmed, []byte("#!"))
 }
 
-func parseOptimalTCPBuffer(meminfoContent string) int {
+func parseMemTotalMB(meminfoContent string) int64 {
 	var memTotalKB int64
 	for _, line := range strings.Split(meminfoContent, "\n") {
 		if strings.HasPrefix(line, "MemTotal:") {
@@ -510,8 +510,11 @@ func parseOptimalTCPBuffer(meminfoContent string) int {
 			break
 		}
 	}
+	return memTotalKB / 1024
+}
 
-	memTotalMB := memTotalKB / 1024
+func parseOptimalTCPBuffer(meminfoContent string) int {
+	memTotalMB := parseMemTotalMB(meminfoContent)
 	if memTotalMB <= 0 {
 		return 8388608
 	}
@@ -525,4 +528,19 @@ func parseOptimalTCPBuffer(meminfoContent string) int {
 	default:
 		return 67108864
 	}
+}
+
+func parseOptimalConntrackMax(meminfoContent string, curMax int) int {
+	minTarget := 65536
+	memTotalMB := parseMemTotalMB(meminfoContent)
+	switch {
+	case memTotalMB > 2048:
+		minTarget = 262144
+	case memTotalMB > 1024:
+		minTarget = 131072
+	}
+	if curMax > minTarget {
+		return curMax
+	}
+	return minTarget
 }

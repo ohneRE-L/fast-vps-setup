@@ -123,7 +123,7 @@ var ruMsgs = Messages{
 	RebootNotice:        "⚠️ Рекомендуется перезагрузить сервер (команда 'reboot') для применения изменений ядра и BBR.",
 	InvalidSelection:    "Некорректный выбор. Введите номера из меню (например, 1-4,7), 'all' или 0 для выхода.",
 	SSHPortApplyFailed:  "Не удалось применить новый порт SSH, используется текущий порт",
-	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3 и закрыта в UFW снаружи. Используйте SSH-туннель (ssh -L 3:127.0.0.1:3 root@<IP>) или настройте SSL/TLS и порт в панели.",
+	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 3:127.0.0.1:3 root@<IP>).",
 }
 
 var enMsgs = Messages{
@@ -176,7 +176,7 @@ var enMsgs = Messages{
 	RebootNotice:        "⚠️ It is recommended to reboot the server ('reboot' command) to apply kernel and BBR changes.",
 	InvalidSelection:    "Invalid selection. Enter menu numbers (e.g., 1-4,7), 'all', or 0 to exit.",
 	SSHPortApplyFailed:  "Failed to apply new SSH port, keeping current port",
-	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3 and is kept closed in UFW. Use an SSH tunnel (ssh -L 3:127.0.0.1:3 root@<IP>) or configure SSL/TLS before exposing it.",
+	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 3:127.0.0.1:3 root@<IP>) to protect credentials.",
 }
 
 var T Messages
@@ -925,6 +925,7 @@ func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
 		_ = run("ufw", "allow", "443", "comment", "VPN")
 	}
 	if allow3xUI {
+		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
 		_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
 	}
 	if allowTelemt {

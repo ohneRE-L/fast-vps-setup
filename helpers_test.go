@@ -62,6 +62,8 @@ func TestHasActiveSSHDInclude(t *testing.T) {
 		{"no include", "Port 22\nPasswordAuthentication yes\n", false},
 		{"include inside Match block", "Port 22\nPasswordAuthentication yes\nMatch User sftp\n\tInclude /etc/ssh/sshd_config.d/*.conf\n", false},
 		{"include before Match block", "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\nMatch User sftp\n\tX11Forwarding no\n", true},
+		{"narrow single-file include ignored", "Include /etc/ssh/sshd_config.d/custom.conf\nPort 22\n", false},
+		{"wildcard star include accepted", "Include /etc/ssh/sshd_config.d/*\nPort 22\n", true},
 	}
 
 	for _, tt := range tests {
@@ -179,9 +181,10 @@ func TestUpdateLegacySSHDPasswordAuth(t *testing.T) {
 	}{
 		{
 			name:              "commented and active directives before Match",
-			input:             "# PasswordAuthentication yes\nChallengeResponseAuthentication yes\nMatch User deploy\n\tPasswordAuthentication yes\n",
+			input:             "# PasswordAuthentication yes\nPubkeyAuthentication no\nChallengeResponseAuthentication yes\nMatch User deploy\n\tPasswordAuthentication yes\n",
 			useKbdInteractive: true,
-			wantContains:      []string{"PasswordAuthentication no", "KbdInteractiveAuthentication no", "ChallengeResponseAuthentication no"},
+			wantContains:      []string{"PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "ChallengeResponseAuthentication no"},
+			wantNotContains:   []string{"PubkeyAuthentication no"},
 			checkBeforeMatch:  true,
 		},
 		{
@@ -229,11 +232,36 @@ func TestHasPasswordAuthBeforeInclude(t *testing.T) {
 	if !hasPasswordAuthBeforeInclude("PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
 		t.Fatal("expected true when PasswordAuthentication yes precedes Include")
 	}
+	if !hasPasswordAuthBeforeInclude("PubkeyAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
+		t.Fatal("expected true when PubkeyAuthentication no precedes Include")
+	}
 	if hasPasswordAuthBeforeInclude("Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\n") {
 		t.Fatal("expected false when Include precedes PasswordAuthentication yes")
 	}
 	if hasPasswordAuthBeforeInclude("#PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
 		t.Fatal("expected false for commented PasswordAuthentication yes")
+	}
+}
+
+func TestParseAllSSHPortsFromConfig(t *testing.T) {
+	got := parseAllSSHPortsFromConfig("port 2222\nport 22\nport 02222\n")
+	if len(got) != 2 || got[0] != "2222" || got[1] != "22" {
+		t.Fatalf("unexpected ports slice: %v", got)
+	}
+}
+
+func TestValidateEffectiveSSHDKeyAuth(t *testing.T) {
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin prohibit-password\n", false); err != nil {
+		t.Fatalf("expected valid root prohibit-password config, got %v", err)
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication no\npermitrootlogin yes\n", true); err == nil {
+		t.Fatal("expected error when pubkeyauthentication is no")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin no\n", false); err == nil {
+		t.Fatal("expected error when permitrootlogin is no without SUDO_USER")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin no\n", true); err != nil {
+		t.Fatalf("expected valid config when permitrootlogin is no with non-root SUDO_USER, got %v", err)
 	}
 }
 

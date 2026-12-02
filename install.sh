@@ -110,4 +110,7 @@ install -m 0755 "$TMP_BIN" "$TARGET"
 
 echo -e "${GREEN}>>> Starting setup_server...${NC}\n"
 cleanup
+if [ ! -t 0 ] && [ -t 1 ] && [ -r /dev/tty ]; then
+    exec "$TARGET" </dev/tty
+fi
 exec "$TARGET"

@@ -10,11 +10,11 @@ An automated **Go** script for fast and secure configuration of a new VPS server
 2.  **Optimization (ulimit):** Increases open files limit to `65535` for stable proxy performance under load.
 3.  **SSH Port (optional):** Moves SSH to your chosen port (fully supporting Ubuntu 22.04/24.04 and `ssh.socket` mechanisms).
 4.  **Firewall (UFW, optional):** Careful configuration with comments for convenience:
-    *   **SSH**: `#SSH` — your current or new port.
-    *   **443**: `#VPN` — for proxy/VPN traffic (TCP & UDP).
-    *   **3/tcp**: `#PANEL` — for 3x-ui management.
-    *   **10443/tcp**: `#SUBSCRIPTION` — for subscriptions.
-    *   **8443/tcp**: For **telemt**.
+    *   **SSH**: `#SSH` — your current or new port (stale SSH port rules are cleaned up automatically on port change).
+    *   **443**: `#VPN` — for proxy/VPN traffic (TCP & UDP, opened when 3x-ui or telemt is selected/installed).
+    *   **3/tcp**: `#PANEL` — for 3x-ui management (opened when 3x-ui is selected/installed).
+    *   **10443/tcp**: `#SUBSCRIPTION` — for subscriptions (opened when 3x-ui is selected/installed).
+    *   **8443/tcp**: For **telemt** (opened when telemt is selected/installed).
 5.  **Interactive Component Menu:** Choose exactly what to install using a startup menu (supports comma inputs, exit on `0`, and invalid input protection): **3x-ui**, **telemt**, **WARP watchdog**, **Fail2Ban**, **BBR**, **DNS (Cloudflare + Google)**, and **full system/kernel updates**.
 6.  **WARP Watchdog:** A script to monitor Cloudflare WARP on port 40000 with automatic restart upon failure (via cron).
 7.  **BBR + BDP/TFO Acceleration:** Enables Google BBR, tunes TCP buffer sizes (BDP), enables TCP Fast Open (TFO), and enables MTU probing to maximize throughput and minimize latency for proxies.
@@ -63,11 +63,11 @@ Upon completion, the script will output configuration frames for your chosen ser
 2.  **Оптимизация (ulimit):** Увеличивает лимит открытых файлов до `65535` для стабильной работы прокси под нагрузкой.
 3.  **Порт SSH (опционально):** Переносит SSH на выбранный вами порт (с полной поддержкой Ubuntu 22.04/24.04 и механизмов `ssh.socket`).
 4.  **Firewall (UFW, опционально):** Тщательная настройка с комментариями для удобства:
-    *   **SSH**: `#SSH` — ваш текущий или новый порт.
-    *   **443**: `#VPN` — для трафика прокси/VPN (TCP и UDP).
-    *   **3/tcp**: `#PANEL` — для управления 3x-ui.
-    *   **10443/tcp**: `#SUBSCRIPTION` — для подписок.
-    *   **8443/tcp**: Для работы **telemt**.
+    *   **SSH**: `#SSH` — ваш текущий или новый порт (при смене порта старое правило удаляется автоматически).
+    *   **443**: `#VPN` — для трафика прокси/VPN (TCP и UDP, открывается при выборе/наличии 3x-ui или telemt).
+    *   **3/tcp**: `#PANEL` — для управления 3x-ui (открывается при выборе/наличии 3x-ui).
+    *   **10443/tcp**: `#SUBSCRIPTION` — для подписок (открывается при выборе/наличии 3x-ui).
+    *   **8443/tcp**: Для работы **telemt** (открывается при выборе/наличии telemt).
 5.  **Интерактивное меню компонентов:** Удобный выбор на старте через номера (с выходом по `0` и валидацией ввода). Вы выбираете, ставить ли **3x-ui**, **telemt**, **WARP watchdog**, **Fail2Ban**, **BBR**, настраивать ли **DNS (Cloudflare + Google)**, а также запускать ли **полное обновление пакетов и ядра**.
 6.  **WARP Watchdog:** Скрипт для мониторинга Cloudflare WARP на порту 40000 с автоматическим перезапуском при сбоях (через cron).
 7.  **Ускорение BBR + BDP/TFO:** Включает алгоритм Google BBR, оптимизирует буферы TCP (BDP), включает TCP Fast Open (TFO) и зондирование MTU для максимальной скорости и минимального пинга прокси.

@@ -70,3 +70,42 @@ func TestLinuxParseSSHPortFromConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
+	home := t.TempDir()
+	uid := os.Getuid()
+	gid := os.Getgid()
+	key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "admin@vps", make([]byte, 36))
+
+	if err := writeAuthorizedKeyToHome(home, uid, gid, key); err != nil {
+		t.Fatalf("writeAuthorizedKeyToHome failed: %v", err)
+	}
+	// Idempotency check
+	if err := writeAuthorizedKeyToHome(home, uid, gid, key); err != nil {
+		t.Fatalf("second writeAuthorizedKeyToHome failed: %v", err)
+	}
+
+	authPath := filepath.Join(home, ".ssh", "authorized_keys")
+	data, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatalf("failed reading authorized_keys: %v", err)
+	}
+	if !hasAuthorizedKey(string(data), key) {
+		t.Fatalf("authorized_keys missing written key: %q", string(data))
+	}
+
+	// Symlink attack check: symlinked authorized_keys must be rejected
+	badHome := t.TempDir()
+	badSSH := filepath.Join(badHome, ".ssh")
+	if err := os.Mkdir(badSSH, 0700); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	victim := filepath.Join(badHome, "victim")
+	_ = os.WriteFile(victim, []byte("secret"), 0600)
+	if err := os.Symlink(victim, filepath.Join(badSSH, "authorized_keys")); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	if err := writeAuthorizedKeyToHome(badHome, uid, gid, key); err == nil {
+		t.Fatal("expected error when authorized_keys is a symlink")
+	}
+}

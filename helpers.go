@@ -18,14 +18,16 @@ import (
 )
 
 var (
-	reActiveSSHDInclude      = regexp.MustCompile(`(?im)^[\t ]*Include\b.*sshd_config\.d`)
+	reActiveSSHDInclude      = regexp.MustCompile(`(?im)^[\t ]*Include\b.*sshd_config\.d/(?:\*(?:\.conf)?|00-[^\s]+)`)
 	reActivePortDirective    = regexp.MustCompile(`(?im)^[\t ]*Port\b.*$`)
 	reAnyPortDirective       = regexp.MustCompile(`(?im)^[\t ]*#?[\t ]*Port\s+\d+\b.*$`)
 	reActivePortValue        = regexp.MustCompile(`(?im)^[\t ]*Port\s+(\d+)\b`)
 	reMatchBlock             = regexp.MustCompile(`(?im)^[\t ]*Match\b`)
 	reDashWithSpaces         = regexp.MustCompile(`\s*-\s*`)
-	reActivePasswordAuthYes  = regexp.MustCompile(`(?im)^[\t ]*(PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)\s+yes\b`)
+	reActiveAuthBeforeInc    = regexp.MustCompile(`(?im)^[\t ]*(?:(?:PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)\s+yes|PubkeyAuthentication\s+no)\b`)
 	reSSHSocketListenPortEnd = regexp.MustCompile(`(?:^|:)(\d+)$`)
+	rePubkeyAuthEffective    = regexp.MustCompile(`(?im)^[\t ]*pubkeyauthentication\s+(\S+)`)
+	rePermitRootEffective    = regexp.MustCompile(`(?im)^[\t ]*permitrootlogin\s+(\S+)`)
 )
 
 var validSSHKeyTypes = map[string]bool{
@@ -112,14 +114,14 @@ func updateSSHDConfigPort(cfg, port string) string {
 	return globalPart
 }
 
-func setGlobalDirectiveNo(globalPart, directive string) string {
+func setGlobalDirectiveValue(globalPart, directive, value string) string {
 	reActive := regexp.MustCompile(`(?im)^[\t ]*` + regexp.QuoteMeta(directive) + `\s+(?:yes|no)\b.*$`)
 	if reActive.MatchString(globalPart) {
 		replaced := false
 		return reActive.ReplaceAllStringFunc(globalPart, func(line string) string {
 			if !replaced {
 				replaced = true
-				return directive + " no"
+				return directive + " " + value
 			}
 			return "#" + line
 		})
@@ -131,18 +133,23 @@ func setGlobalDirectiveNo(globalPart, directive string) string {
 		return reAny.ReplaceAllStringFunc(globalPart, func(line string) string {
 			if !replaced {
 				replaced = true
-				return directive + " no"
+				return directive + " " + value
 			}
 			return line
 		})
 	}
 
-	return appendGlobalDirective(globalPart, directive+" no")
+	return appendGlobalDirective(globalPart, directive+" "+value)
+}
+
+func setGlobalDirectiveNo(globalPart, directive string) string {
+	return setGlobalDirectiveValue(globalPart, directive, "no")
 }
 
 func updateLegacySSHDPasswordAuth(cfg string, useKbdInteractive bool) string {
 	globalPart, matchPart, hasMatch := splitAtFirstMatch(cfg)
 
+	globalPart = setGlobalDirectiveValue(globalPart, "PubkeyAuthentication", "yes")
 	globalPart = setGlobalDirectiveNo(globalPart, "PasswordAuthentication")
 	if useKbdInteractive {
 		globalPart = setGlobalDirectiveNo(globalPart, "KbdInteractiveAuthentication")
@@ -172,17 +179,49 @@ func hasPasswordAuthBeforeInclude(cfg string) bool {
 		return false
 	}
 	beforeInclude := globalPart[:includeLoc[0]]
-	return reActivePasswordAuthYes.MatchString(beforeInclude)
+	return reActiveAuthBeforeInc.MatchString(beforeInclude)
+}
+
+func parseAllSSHPortsFromConfig(cfg string) []string {
+	matches := reActivePortValue.FindAllStringSubmatch(cfg, -1)
+	var ports []string
+	seen := make(map[string]bool)
+	for _, m := range matches {
+		if len(m) > 1 && isValidPort(m[1]) {
+			p, _ := strconv.Atoi(m[1])
+			norm := strconv.Itoa(p)
+			if !seen[norm] {
+				seen[norm] = true
+				ports = append(ports, norm)
+			}
+		}
+	}
+	return ports
 }
 
 func parseSSHPortFromConfig(cfg string) string {
-	if match := reActivePortValue.FindStringSubmatch(cfg); len(match) > 1 {
-		if isValidPort(match[1]) {
-			port, _ := strconv.Atoi(match[1])
-			return strconv.Itoa(port)
-		}
+	ports := parseAllSSHPortsFromConfig(cfg)
+	if len(ports) > 0 {
+		return ports[0]
 	}
 	return ""
+}
+
+func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
+	if m := rePubkeyAuthEffective.FindStringSubmatch(sshdTOutput); len(m) > 1 {
+		if !strings.EqualFold(m[1], "yes") {
+			return fmt.Errorf("effective PubkeyAuthentication is %q (expected yes)", m[1])
+		}
+	}
+	if !hasSudoUser {
+		if m := rePermitRootEffective.FindStringSubmatch(sshdTOutput); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if val == "no" || val == "forced-commands-only" {
+				return fmt.Errorf("effective PermitRootLogin is %q while no non-root SUDO_USER is set", m[1])
+			}
+		}
+	}
+	return nil
 }
 
 func parseSSHSocketListenPort(showOutput string) string {

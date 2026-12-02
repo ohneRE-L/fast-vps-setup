@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -202,6 +203,11 @@ func waitForFile(path string, timeout time.Duration) bool {
 	return false
 }
 
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
 func main() {
 	if _, err := os.Stat("/etc/debian_version"); os.IsNotExist(err) {
 		log.Fatalf("❌ Error: This script is only intended for Debian / Ubuntu! / Ошибка: Этот скрипт предназначен только для Debian / Ubuntu!")
@@ -279,7 +285,8 @@ func main() {
 	updateSystemChoice := chosen["11"]
 	setupSwapChoice := chosen["12"]
 
-	sshPort := getCurrentSSHPort()
+	initialSSHPort := getCurrentSSHPort()
+	sshPort := initialSSHPort
 	if changeSSHPortChoice {
 		for {
 			fmt.Print(T.SSHPortPrompt)
@@ -375,14 +382,17 @@ func main() {
 
 	if disableSSHSocketChoice {
 		fmt.Println("\n" + T.DisablingSocket)
-		disableSSHSocket()
+		disableSSHSocket(!changeSSHPortChoice)
 	}
 
+	portChanged := false
 	if changeSSHPortChoice {
 		fmt.Println("\n" + T.SSHChange + sshPort)
-		if err := applySSHPort(sshPort); err != nil {
+		if err := applySSHPort(sshPort, initialSSHPort); err != nil {
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
 			sshPort = getCurrentSSHPort()
+		} else {
+			portChanged = sshPort != initialSSHPort
 		}
 	}
 
@@ -398,7 +408,13 @@ func main() {
 
 	if configureUFWChoice {
 		fmt.Println("\n" + T.UFWSetup)
-		configureUFW(sshPort)
+		stalePort := ""
+		if portChanged {
+			stalePort = initialSSHPort
+		}
+		has3xUI := install3xUI || fileExists("/usr/local/x-ui/x-ui")
+		hasTelemt := installTelemtChoice || fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
+		configureUFW(sshPort, stalePort, has3xUI, hasTelemt)
 	}
 
 	if install3xUI || installTelemtChoice {
@@ -505,7 +521,8 @@ func ensureFstabSwap() {
 		log.Printf("⚠️ Failed to read /etc/fstab: %v\n", err)
 		return
 	}
-	if hasFstabSwapEntry(string(fstab)) {
+	updated, changed := ensureFstabSwapContent(string(fstab))
+	if !changed {
 		return
 	}
 	f, err := os.OpenFile("/etc/fstab", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
@@ -513,11 +530,7 @@ func ensureFstabSwap() {
 		log.Printf("⚠️ Failed to open /etc/fstab for writing: %v\n", err)
 		return
 	}
-	prefix := ""
-	if len(fstab) > 0 && !strings.HasSuffix(string(fstab), "\n") {
-		prefix = "\n"
-	}
-	if _, err := f.WriteString(prefix + "/swapfile none swap sw 0 0\n"); err != nil {
+	if _, err := f.WriteString(updated[len(string(fstab)):]); err != nil {
 		log.Printf("⚠️ Failed to write to /etc/fstab: %v\n", err)
 	}
 	_ = f.Close()
@@ -655,11 +668,24 @@ func setUlimits() {
 	_ = run("systemctl", "daemon-reload")
 }
 
-func applySSHPort(port string) error {
+func deleteUFWSSHPort(oldPort string) {
+	if oldPort == "" || oldPort == "3" || oldPort == "443" || oldPort == "8443" || oldPort == "10443" || oldPort == "9000" || oldPort == "40000" {
+		return
+	}
+	_ = exec.Command("ufw", "delete", "allow", oldPort+"/tcp").Run()
+	if oldPort == "22" {
+		_ = exec.Command("ufw", "delete", "allow", "22").Run()
+		_ = exec.Command("ufw", "delete", "allow", "OpenSSH").Run()
+	}
+}
+
+func applySSHPort(port, prevPort string) error {
 	// 1. Если на сервере уже активен UFW, сначала открываем новый порт во избежание lockout
+	ufwActive := false
 	ufwCmd := exec.Command("ufw", "status")
 	ufwCmd.Env = append(os.Environ(), "LC_ALL=C")
 	if ufwStatus, err := ufwCmd.Output(); err == nil && strings.Contains(string(ufwStatus), "Status: active") {
+		ufwActive = true
 		if err := run("ufw", "prepend", "allow", port+"/tcp", "comment", "SSH"); err != nil {
 			if err := run("ufw", "allow", port+"/tcp", "comment", "SSH"); err != nil {
 				return fmt.Errorf("failed to allow SSH port %s in active UFW: %w", port, err)
@@ -677,8 +703,14 @@ func applySSHPort(port string) error {
 	if err := os.WriteFile(dropInPath, []byte("Port "+port+"\n"), 0644); err != nil {
 		return fmt.Errorf("failed to write %s: %w", dropInPath, err)
 	}
+	prevLegacyDropIn, prevLegacyErr := os.ReadFile("/etc/ssh/sshd_config.d/99-port.conf")
 	_ = os.Remove("/etc/ssh/sshd_config.d/99-port.conf")
 
+	type fileBackup struct {
+		path string
+		data []byte
+	}
+	var extraDropInBackups []fileBackup
 	var prevMainCfg []byte
 	mainCfgModified := false
 	rollback := func() {
@@ -686,6 +718,12 @@ func applySSHPort(port string) error {
 			_ = os.WriteFile(dropInPath, prevDropIn, 0644)
 		} else {
 			_ = os.Remove(dropInPath)
+		}
+		if prevLegacyErr == nil {
+			_ = os.WriteFile("/etc/ssh/sshd_config.d/99-port.conf", prevLegacyDropIn, 0644)
+		}
+		for _, b := range extraDropInBackups {
+			_ = os.WriteFile(b.path, b.data, 0644)
 		}
 		if mainCfgModified {
 			_ = os.WriteFile("/etc/ssh/sshd_config", prevMainCfg, 0644)
@@ -697,13 +735,29 @@ func applySSHPort(port string) error {
 		cfgStr := string(cfg)
 
 		if hasActiveSSHDInclude(cfgStr) {
-			// Комментируем активные директивы Port, чтобы OpenSSH не слушал оба порта
+			// Комментируем активные директивы Port в основном конфиге и прочих drop-in файлах
 			if newCfg, changed := commentActivePorts(cfgStr); changed {
 				if err := os.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
 					rollback()
 					return fmt.Errorf("failed to comment out old Port in /etc/ssh/sshd_config: %w", err)
 				}
 				mainCfgModified = true
+			}
+			if dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+				for _, p := range dropIns {
+					if p == dropInPath {
+						continue
+					}
+					if dData, err := os.ReadFile(p); err == nil {
+						if updatedDropIn, changed := commentActivePorts(string(dData)); changed {
+							if err := os.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
+								rollback()
+								return fmt.Errorf("failed to comment out old Port in %s: %w", p, err)
+							}
+							extraDropInBackups = append(extraDropInBackups, fileBackup{path: p, data: dData})
+						}
+					}
+				}
 			}
 		} else {
 			// Старые системы без Include: меняем директиву прямо в основном конфиге (до Match-блока)
@@ -718,11 +772,18 @@ func applySSHPort(port string) error {
 		}
 	}
 
-	// 3. Валидируем конфигурацию перед перезапуском демона
+	// 3. Валидируем синтаксис (sshd -t) и эффективный порт (sshd -T) перед перезапуском демона
 	_ = os.MkdirAll("/run/sshd", 0755)
 	if out, err := exec.Command("sshd", "-t").CombinedOutput(); err != nil {
 		rollback()
 		return fmt.Errorf("sshd -t failed, changes rolled back: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if outT, err := exec.Command("sshd", "-T").Output(); err == nil {
+		ports := parseAllSSHPortsFromConfig(string(outT))
+		if len(ports) > 0 && (len(ports) != 1 || ports[0] != port) {
+			rollback()
+			return fmt.Errorf("sshd -T effective ports %v do not match %s, changes rolled back", ports, port)
+		}
 	}
 
 	// 4. Перезапускаем ssh.socket / sshd
@@ -736,11 +797,16 @@ func applySSHPort(port string) error {
 		}
 		listenConfPath := "/etc/systemd/system/ssh.socket.d/listen.conf"
 		prevListenConf, prevListenErr := os.ReadFile(listenConfPath)
+		overridePath := "/etc/systemd/system/ssh.socket.d/override.conf"
+		prevOverride, prevOverrideErr := os.ReadFile(overridePath)
 		restoreListenConf := func() {
 			if prevListenErr == nil {
 				_ = os.WriteFile(listenConfPath, prevListenConf, 0644)
 			} else if os.IsNotExist(prevListenErr) {
 				_ = os.Remove(listenConfPath)
+			}
+			if prevOverrideErr == nil {
+				_ = os.WriteFile(overridePath, prevOverride, 0644)
 			}
 		}
 		data := fmt.Sprintf("[Socket]\nListenStream=\nListenStream=%s\n", port)
@@ -749,7 +815,7 @@ func applySSHPort(port string) error {
 			rollback()
 			return fmt.Errorf("failed to write ssh.socket listen.conf: %w", err)
 		}
-		_ = os.Remove("/etc/systemd/system/ssh.socket.d/override.conf")
+		_ = os.Remove(overridePath)
 		if err := run("systemctl", "daemon-reload"); err != nil {
 			restoreListenConf()
 			_ = run("systemctl", "daemon-reload")
@@ -759,6 +825,7 @@ func applySSHPort(port string) error {
 		if err := run("systemctl", "restart", "ssh.socket"); err != nil {
 			restoreListenConf()
 			_ = run("systemctl", "daemon-reload")
+			_ = exec.Command("systemctl", "restart", "ssh.socket").Run()
 			rollback()
 			return fmt.Errorf("systemctl restart ssh.socket failed: %w", err)
 		}
@@ -770,6 +837,11 @@ func applySSHPort(port string) error {
 				return fmt.Errorf("failed to restart sshd/ssh: %w", err)
 			}
 		}
+	}
+
+	if ufwActive && prevPort != "" && prevPort != port {
+		deleteUFWSSHPort(prevPort)
+		_ = run("ufw", "reload")
 	}
 	return nil
 }
@@ -821,7 +893,7 @@ net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 	_ = run("sysctl", "-p", "/etc/sysctl.d/99-conntrack.conf")
 }
 
-func configureUFW(sshPort string) {
+func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
 	_ = os.Setenv("DEBIAN_FRONTEND", "noninteractive")
 	if err := run("apt-get", "install", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "ufw"); err != nil {
 		log.Printf("⚠️ Failed to install ufw: %v\n", err)
@@ -843,11 +915,20 @@ func configureUFW(sshPort string) {
 			return
 		}
 	}
+	if prevSSHPort != "" && prevSSHPort != sshPort {
+		deleteUFWSSHPort(prevSSHPort)
+	}
 
-	_ = run("ufw", "allow", "443", "comment", "VPN")
-	_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
-	_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
-	_ = run("ufw", "allow", "8443/tcp", "comment", "telemt")
+	if allow3xUI || allowTelemt {
+		_ = run("ufw", "allow", "443", "comment", "VPN")
+	}
+	if allow3xUI {
+		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
+		_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
+	}
+	if allowTelemt {
+		_ = run("ufw", "allow", "8443/tcp", "comment", "telemt")
+	}
 	_ = run("ufw", "deny", "9000", "comment", "nginx")
 	_ = run("ufw", "deny", "40000", "comment", "warp")
 	if err := run("ufw", "--force", "enable"); err != nil {
@@ -1067,8 +1148,8 @@ net.ipv4.tcp_keepalive_probes = 3
 		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-bbr.conf: %v\n", err)
 		return
 	}
-	if err := run("sysctl", "--system"); err != nil {
-		log.Printf("⚠️ sysctl --system failed; BBR may not be supported on this kernel: %v\n", err)
+	if err := run("sysctl", "-p", "/etc/sysctl.d/99-bbr.conf"); err != nil {
+		log.Printf("⚠️ sysctl -p /etc/sysctl.d/99-bbr.conf failed; BBR may not be supported on this kernel: %v\n", err)
 	}
 	if avail, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control"); err == nil {
 		if !strings.Contains(string(avail), "bbr") {
@@ -1192,33 +1273,61 @@ func getCurrentSSHPort() string {
 	return "22"
 }
 
-func setupSSHKey(key string) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return
+func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
+	if homeDir == "" || !filepath.IsAbs(homeDir) {
+		return fmt.Errorf("invalid home directory %q", homeDir)
+	}
+	homeFi, err := os.Lstat(homeDir)
+	if err != nil {
+		return fmt.Errorf("cannot stat home directory %s: %w", homeDir, err)
+	}
+	if homeFi.Mode()&os.ModeSymlink != 0 || !homeFi.IsDir() {
+		return fmt.Errorf("home path %s is not a regular directory", homeDir)
 	}
 
-	if err := os.MkdirAll("/root/.ssh", 0700); err != nil {
-		log.Printf("❌ Failed to create /root/.ssh: %v\n", err)
-		return
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if fi, err := os.Lstat(sshDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("%s is a symlink or not a directory", sshDir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Mkdir(sshDir, 0700); err != nil {
+			return fmt.Errorf("failed to create %s: %w", sshDir, err)
+		}
+	} else {
+		return fmt.Errorf("failed to stat %s: %w", sshDir, err)
 	}
-	if err := os.Chmod("/root/.ssh", 0700); err != nil {
-		log.Printf("❌ Failed to set permissions on /root/.ssh: %v\n", err)
-		return
+	if err := os.Chmod(sshDir, 0700); err != nil {
+		return fmt.Errorf("failed to chmod %s: %w", sshDir, err)
+	}
+	if err := os.Chown(sshDir, uid, gid); err != nil {
+		return fmt.Errorf("failed to chown %s: %w", sshDir, err)
 	}
 
-	authKeys, err := os.ReadFile("/root/.ssh/authorized_keys")
-	if err != nil && !os.IsNotExist(err) {
-		log.Printf("❌ Failed to read /root/.ssh/authorized_keys: %v\n", err)
-		return
+	authPath := filepath.Join(sshDir, "authorized_keys")
+	if fi, err := os.Lstat(authPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			return fmt.Errorf("%s is a symlink or directory", authPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to stat %s: %w", authPath, err)
 	}
-	keyExists := err == nil && hasAuthorizedKey(string(authKeys), key)
 
-	if !keyExists {
-		f, err := os.OpenFile("/root/.ssh/authorized_keys", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	var authKeys []byte
+	if rf, err := os.OpenFile(authPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+		authKeys, err = io.ReadAll(rf)
+		_ = rf.Close()
 		if err != nil {
-			log.Printf("❌ Failed to open /root/.ssh/authorized_keys: %v\n", err)
-			return
+			return fmt.Errorf("failed to read %s: %w", authPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to open %s for reading: %w", authPath, err)
+	}
+
+	if !hasAuthorizedKey(string(authKeys), key) {
+		f, err := os.OpenFile(authPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		if err != nil {
+			return fmt.Errorf("failed to open %s for writing: %w", authPath, err)
 		}
 		prefix := ""
 		if len(authKeys) > 0 && !strings.HasSuffix(string(authKeys), "\n") {
@@ -1226,15 +1335,66 @@ func setupSSHKey(key string) {
 		}
 		if _, err := f.WriteString(prefix + key + "\n"); err != nil {
 			_ = f.Close()
-			log.Printf("❌ Failed to write to /root/.ssh/authorized_keys: %v. Password auth will NOT be disabled!\n", err)
-			return
+			return fmt.Errorf("failed to write key to %s: %w", authPath, err)
 		}
-		_ = f.Close()
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to chmod %s: %w", authPath, err)
+		}
+		if err := f.Chown(uid, gid); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to chown %s: %w", authPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("failed to close %s: %w", authPath, err)
+		}
+		return nil
 	}
 
-	if err := os.Chmod("/root/.ssh/authorized_keys", 0600); err != nil {
-		log.Printf("❌ Failed to set permissions on /root/.ssh/authorized_keys: %v. Password auth will NOT be disabled!\n", err)
+	if err := os.Chmod(authPath, 0600); err != nil {
+		return fmt.Errorf("failed to chmod %s: %w", authPath, err)
+	}
+	if err := os.Chown(authPath, uid, gid); err != nil {
+		return fmt.Errorf("failed to chown %s: %w", authPath, err)
+	}
+	return nil
+}
+
+func setupSSHKey(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
 		return
+	}
+
+	if _, err := os.Lstat("/root"); os.IsNotExist(err) {
+		if err := os.MkdirAll("/root", 0700); err != nil {
+			log.Printf("❌ Failed to create /root: %v\n", err)
+			return
+		}
+	}
+	if err := writeAuthorizedKeyToHome("/root", 0, 0, key); err != nil {
+		log.Printf("❌ Failed to install SSH key for root: %v. Password auth will NOT be disabled!\n", err)
+		return
+	}
+
+	hasSudoTarget := false
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		u, err := user.Lookup(sudoUser)
+		if err != nil {
+			log.Printf("❌ Failed to look up SUDO_USER %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
+			return
+		}
+		uid, errU := strconv.Atoi(u.Uid)
+		gid, errG := strconv.Atoi(u.Gid)
+		if errU != nil || errG != nil {
+			log.Printf("❌ Invalid UID/GID for SUDO_USER %q (%s:%s). Password auth will NOT be disabled!\n", sudoUser, u.Uid, u.Gid)
+			return
+		}
+		if err := writeAuthorizedKeyToHome(u.HomeDir, uid, gid, key); err != nil {
+			log.Printf("❌ Failed to install SSH key for sudo user %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
+			return
+		}
+		hasSudoTarget = true
 	}
 
 	// 1. Drop-in config для OpenSSH (00- для приоритета над 50-cloud-init.conf)
@@ -1244,17 +1404,32 @@ func setupSSHKey(key string) {
 	}
 	dropinPath := "/etc/ssh/sshd_config.d/00-disable-passwords.conf"
 	prevDropin, prevDropinErr := os.ReadFile(dropinPath)
-	dropinCfg := "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+	dropinCfg := "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
 	if err := os.WriteFile(dropinPath, []byte(dropinCfg), 0644); err != nil {
 		log.Printf("⚠️ Failed to write %s: %v\n", dropinPath, err)
 		return
 	}
+	prevLegacyDropin, prevLegacyErr := os.ReadFile("/etc/ssh/sshd_config.d/99-disable-passwords.conf")
 	_ = os.Remove("/etc/ssh/sshd_config.d/99-disable-passwords.conf")
 
-	// 2. Fallback для старых OpenSSH без Include или если PasswordAuthentication yes предшествует Include
+	// 2. Fallback для старых OpenSSH без Include или если директивы предшествуют Include
 	var prevMainCfg []byte
 	mainCfgModified := false
 	needMainCfgUpdate := false
+	rollback := func() {
+		if prevDropinErr == nil {
+			_ = os.WriteFile(dropinPath, prevDropin, 0644)
+		} else {
+			_ = os.Remove(dropinPath)
+		}
+		if prevLegacyErr == nil {
+			_ = os.WriteFile("/etc/ssh/sshd_config.d/99-disable-passwords.conf", prevLegacyDropin, 0644)
+		}
+		if mainCfgModified {
+			_ = os.WriteFile("/etc/ssh/sshd_config", prevMainCfg, 0644)
+		}
+	}
+
 	if cfg, err := os.ReadFile("/etc/ssh/sshd_config"); err == nil {
 		prevMainCfg = cfg
 		cfgStr := string(cfg)
@@ -1271,13 +1446,13 @@ func setupSSHKey(key string) {
 		}
 	}
 
-	// 3. Валидируем конфигурацию через sshd -t перед перезапуском демона
+	// 3. Валидируем конфигурацию через sshd -t и эффективные опции через sshd -T перед перезапуском
 	_ = os.MkdirAll("/run/sshd", 0755)
 	out, valErr := exec.Command("sshd", "-t").CombinedOutput()
 	if valErr != nil && strings.Contains(string(out), "KbdInteractiveAuthentication") {
 		// Fallback для Debian 11 / OpenSSH < 8.7 (опция KbdInteractiveAuthentication не поддерживается)
 		log.Printf("⚠️ sshd -t rejected KbdInteractiveAuthentication, retrying with ChallengeResponseAuthentication...\n")
-		dropinCfgFallback := "PasswordAuthentication no\nChallengeResponseAuthentication no\n"
+		dropinCfgFallback := "PubkeyAuthentication yes\nPasswordAuthentication no\nChallengeResponseAuthentication no\n"
 		if err := os.WriteFile(dropinPath, []byte(dropinCfgFallback), 0644); err != nil {
 			log.Printf("⚠️ Failed to rewrite %s: %v\n", dropinPath, err)
 		}
@@ -1295,16 +1470,17 @@ func setupSSHKey(key string) {
 	}
 
 	if valErr != nil {
-		if prevDropinErr == nil {
-			_ = os.WriteFile(dropinPath, prevDropin, 0644)
-		} else {
-			_ = os.Remove(dropinPath)
-		}
-		if mainCfgModified {
-			_ = os.WriteFile("/etc/ssh/sshd_config", prevMainCfg, 0644)
-		}
+		rollback()
 		log.Printf("❌ sshd -t failed, changes rolled back: %v (%s)\n", valErr, strings.TrimSpace(string(out)))
 		return
+	}
+
+	if outT, err := exec.Command("sshd", "-T").Output(); err == nil {
+		if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
+			rollback()
+			log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
+			return
+		}
 	}
 
 	if err := exec.Command("systemctl", "restart", "sshd").Run(); err != nil {
@@ -1312,13 +1488,24 @@ func setupSSHKey(key string) {
 	}
 }
 
-func disableSSHSocket() {
+func disableSSHSocket(preservePort bool) {
+	preservedPort := ""
+	if preservePort {
+		preservedPort = getCurrentSSHPort()
+	}
 	_ = os.Remove("/etc/systemd/system/ssh.socket.d/listen.conf")
 	_ = os.Remove("/etc/systemd/system/ssh.socket.d/override.conf")
 	_ = run("systemctl", "daemon-reload")
 	_ = run("systemctl", "stop", "ssh.socket")
 	_ = run("systemctl", "disable", "ssh.socket")
 	_ = run("systemctl", "daemon-reload")
+
+	if preservePort && preservedPort != "" && getCurrentSSHPort() != preservedPort {
+		if err := applySSHPort(preservedPort, ""); err == nil {
+			return
+		}
+	}
+
 	if err := exec.Command("systemctl", "enable", "--now", "sshd").Run(); err == nil {
 		_ = run("systemctl", "restart", "sshd")
 	} else {

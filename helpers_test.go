@@ -595,3 +595,17 @@ func TestOptimalConntrackMax(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateFail2BanSSHPort(t *testing.T) {
+	in := "[sshd]\nenabled = true\nbackend = systemd\nport = 22\nmaxretry = 5\n"
+	got, changed := updateFail2BanSSHPort(in, "9049")
+	if !changed {
+		t.Fatal("expected fail2ban port to change")
+	}
+	if !strings.Contains(got, "port = 9049\n") || strings.Contains(got, "port = 22\n") {
+		t.Fatalf("unexpected jail config:\n%s", got)
+	}
+	if _, changedAgain := updateFail2BanSSHPort(got, "9049"); changedAgain {
+		t.Fatal("expected idempotent no-op when port already matches")
+	}
+}

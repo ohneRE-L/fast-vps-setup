@@ -15,7 +15,6 @@ An automated **Go** script for fast and secure configuration of a new VPS server
     *   **3/tcp**: `#PANEL` — for 3x-ui management (opened when 3x-ui is selected/installed).
     *   **10443/tcp**: `#SUBSCRIPTION` — for subscriptions (opened when 3x-ui is selected/installed).
     *   **8443/tcp**: For **telemt** (opened when telemt is selected/installed).
-    *   **Anti-SSRF:** outbound `169.254.0.0/16` (cloud metadata) is blocked.
 5.  **Interactive Component Menu:** Choose exactly what to install using a startup menu (supports comma inputs, exit on `0`, and invalid input protection): **3x-ui**, **telemt**, **WARP watchdog**, **Fail2Ban**, **BBR**, **DNS (Cloudflare + Google)**, and **full system/kernel updates**.
 6.  **WARP Watchdog:** A script to monitor Cloudflare WARP on port 40000 with automatic restart upon failure (via cron).
 7.  **BBR + BDP/TFO Acceleration:** Enables Google BBR, tunes TCP buffer sizes (BDP), enables TCP Fast Open (TFO), and enables MTU probing to maximize throughput and minimize latency for proxies.
@@ -69,7 +68,6 @@ Upon completion, the script will output configuration frames for your chosen ser
     *   **3/tcp**: `#PANEL` — для управления 3x-ui (открывается при выборе/наличии 3x-ui).
     *   **10443/tcp**: `#SUBSCRIPTION` — для подписок (открывается при выборе/наличии 3x-ui).
     *   **8443/tcp**: Для работы **telemt** (открывается при выборе/наличии telemt).
-    *   **Anti-SSRF:** исходящий доступ к `169.254.0.0/16` (cloud metadata) заблокирован.
 5.  **Интерактивное меню компонентов:** Удобный выбор на старте через номера (с выходом по `0` и валидацией ввода). Вы выбираете, ставить ли **3x-ui**, **telemt**, **WARP watchdog**, **Fail2Ban**, **BBR**, настраивать ли **DNS (Cloudflare + Google)**, а также запускать ли **полное обновление пакетов и ядра**.
 6.  **WARP Watchdog:** Скрипт для мониторинга Cloudflare WARP на порту 40000 с автоматическим перезапуском при сбоях (через cron).
 7.  **Ускорение BBR + BDP/TFO:** Включает алгоритм Google BBR, оптимизирует буферы TCP (BDP), включает TCP Fast Open (TFO) и зондирование MTU для максимальной скорости и минимального пинга прокси.

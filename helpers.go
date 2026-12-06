@@ -28,6 +28,7 @@ var (
 	reSSHSocketListenPortEnd = regexp.MustCompile(`(?:^|:)(\d+)$`)
 	rePubkeyAuthEffective    = regexp.MustCompile(`(?im)^[\t ]*pubkeyauthentication\s+(\S+)`)
 	rePermitRootEffective    = regexp.MustCompile(`(?im)^[\t ]*permitrootlogin\s+(\S+)`)
+	reFail2BanPort           = regexp.MustCompile(`(?im)^[\t ]*port\s*=.*$`)
 )
 
 var validSSHKeyTypes = map[string]bool{
@@ -543,4 +544,12 @@ func parseOptimalConntrackMax(meminfoContent string, curMax int) int {
 		return curMax
 	}
 	return minTarget
+}
+
+func updateFail2BanSSHPort(cfg, port string) (string, bool) {
+	if !reFail2BanPort.MatchString(cfg) {
+		return cfg, false
+	}
+	updated := reFail2BanPort.ReplaceAllString(cfg, "port = "+port)
+	return updated, updated != cfg
 }

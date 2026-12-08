@@ -2,11 +2,19 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeWireSSHKey(wireAlgo, textType, comment string, payload []byte) string {
@@ -21,6 +29,71 @@ func makeWireSSHKey(wireAlgo, textType, comment string, payload []byte) string {
 		return textType + " " + b64 + " " + comment
 	}
 	return textType + " " + b64
+}
+
+func TestFileRollback(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "sshd_config")
+	created := filepath.Join(dir, "00-port.conf")
+	deleted := filepath.Join(dir, "99-port.conf")
+	missing := filepath.Join(dir, "never-existed.conf")
+
+	if err := os.WriteFile(existing, []byte("Port 22\n"), 0600); err != nil {
+		t.Fatalf("setup existing failed: %v", err)
+	}
+	if err := os.WriteFile(deleted, []byte("Port 222\n"), 0644); err != nil {
+		t.Fatalf("setup deleted failed: %v", err)
+	}
+
+	var rb fileRollback
+	if err := rb.WriteFile(created, []byte("Port 2222\n"), 0644); err != nil {
+		t.Fatalf("WriteFile created failed: %v", err)
+	}
+	if err := rb.WriteFile(existing, []byte("#Port 22\n"), 0644); err != nil {
+		t.Fatalf("first WriteFile existing failed: %v", err)
+	}
+	// Second mutation of the same file must NOT overwrite the initial snapshot
+	if err := rb.WriteFile(existing, []byte("Port 9999\n"), 0644); err != nil {
+		t.Fatalf("second WriteFile existing failed: %v", err)
+	}
+	if err := rb.Remove(deleted); err != nil {
+		t.Fatalf("Remove deleted failed: %v", err)
+	}
+	if err := rb.Remove(missing); err != nil {
+		t.Fatalf("Remove missing failed: %v", err)
+	}
+
+	// Directory must be rejected as non-regular
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	if err := rb.WriteFile(subDir, []byte("bad"), 0644); err == nil {
+		t.Fatal("expected error when calling fileRollback.WriteFile on a directory")
+	}
+
+	rb.Rollback()
+
+	gotExisting, err := os.ReadFile(existing)
+	if err != nil || string(gotExisting) != "Port 22\n" {
+		t.Fatalf("existing restored = (%q, %v), want %q", string(gotExisting), err, "Port 22\n")
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(existing)
+		if err != nil || fi.Mode().Perm() != 0600 {
+			t.Fatalf("existing perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+		}
+	}
+	if _, err := os.Lstat(created); !os.IsNotExist(err) {
+		t.Fatalf("expected created file to be removed on rollback, got err=%v", err)
+	}
+	gotDeleted, err := os.ReadFile(deleted)
+	if err != nil || string(gotDeleted) != "Port 222\n" {
+		t.Fatalf("deleted restored = (%q, %v), want %q", string(gotDeleted), err, "Port 222\n")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("expected missing file to remain absent, got err=%v", err)
+	}
 }
 
 func TestIsSSHSocketActive(t *testing.T) {
@@ -56,6 +129,9 @@ func TestHasActiveSSHDInclude(t *testing.T) {
 		want bool
 	}{
 		{"active include", "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n", true},
+		{"equals syntax include", "Include=/etc/ssh/sshd_config.d/*.conf\nPort 22\n", true},
+		{"quoted include", "Include \"/etc/ssh/sshd_config.d/*.conf\"\n", true},
+		{"00-wildcard include", "Include /etc/ssh/sshd_config.d/00-*.conf\n", true},
 		{"indented lowercase include", "  include /etc/ssh/sshd_config.d/*.conf\n", true},
 		{"commented include", "#Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n", false},
 		{"spaced commented include", "  # Include /etc/ssh/sshd_config.d/*.conf\n", false},
@@ -63,6 +139,8 @@ func TestHasActiveSSHDInclude(t *testing.T) {
 		{"include inside Match block", "Port 22\nPasswordAuthentication yes\nMatch User sftp\n\tInclude /etc/ssh/sshd_config.d/*.conf\n", false},
 		{"include before Match block", "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\nMatch User sftp\n\tX11Forwarding no\n", true},
 		{"narrow single-file include ignored", "Include /etc/ssh/sshd_config.d/custom.conf\nPort 22\n", false},
+		{"narrow 00-custom.conf single-file include ignored", "Include /etc/ssh/sshd_config.d/00-custom.conf\nPort 22\n", false},
+		{"trailing comment mentioning wildcard ignored", "Include /etc/ssh/other.conf # /etc/ssh/sshd_config.d/*.conf\n", false},
 		{"wildcard star include accepted", "Include /etc/ssh/sshd_config.d/*\nPort 22\n", true},
 	}
 
@@ -86,6 +164,12 @@ func TestCommentActivePorts(t *testing.T) {
 			name:        "standard Port 22",
 			input:       "Port 22\nPasswordAuthentication yes\n",
 			want:        "#Port 22\nPasswordAuthentication yes\n",
+			wantChanged: true,
+		},
+		{
+			name:        "Port=22 syntax",
+			input:       "Port=22\n",
+			want:        "#Port=22\n",
 			wantChanged: true,
 		},
 		{
@@ -121,6 +205,21 @@ func TestCommentActivePorts(t *testing.T) {
 	}
 }
 
+func TestCommentWeakSSHDAuthDirectives(t *testing.T) {
+	in := "PasswordAuthentication yes\nKbdInteractiveAuthentication=yes\nChallengeResponseAuthentication yes\nPubkeyAuthentication no\nPasswordAuthentication no\nMatch User sftp\n\tPasswordAuthentication yes\n"
+	got, changed := commentWeakSSHDAuthDirectives(in)
+	if !changed {
+		t.Fatal("expected weak directives to be commented")
+	}
+	want := "#PasswordAuthentication yes\n#KbdInteractiveAuthentication=yes\n#ChallengeResponseAuthentication yes\n#PubkeyAuthentication no\nPasswordAuthentication no\nMatch User sftp\n\tPasswordAuthentication yes\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if _, changedAgain := commentWeakSSHDAuthDirectives(got); changedAgain {
+		t.Fatal("expected idempotent no-op on second call")
+	}
+}
+
 func TestUpdateSSHDConfigPort(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -139,6 +238,12 @@ func TestUpdateSSHDConfigPort(t *testing.T) {
 			input: "Port 222\nSubsystem sftp /usr/lib/openssh/sftp-server\n",
 			port:  "2222",
 			want:  "Port 2222\nSubsystem sftp /usr/lib/openssh/sftp-server\n",
+		},
+		{
+			name:  "Port=22 syntax replaced cleanly",
+			input: "Port=22\n",
+			port:  "9049",
+			want:  "Port 9049\n",
 		},
 		{
 			name:  "multiple active ports replaces first and comments second",
@@ -167,6 +272,17 @@ func TestUpdateSSHDConfigPort(t *testing.T) {
 				t.Fatalf("got:\n%q\nwant:\n%q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSingleLineHorizontalWhitespaceDirectives(t *testing.T) {
+	// Ensure trailing space + newline does NOT swallow the next line as the Port value
+	multiline := "Port \n2222\n"
+	if got := parseSSHPortFromConfig(multiline); got != "" {
+		t.Fatalf("expected empty port for broken multiline directive, got %q", got)
+	}
+	if got := parseSSHPortFromConfig("Port=2222\n"); got != "2222" {
+		t.Fatalf("expected Port=2222 to parse as 2222, got %q", got)
 	}
 }
 
@@ -232,6 +348,9 @@ func TestHasPasswordAuthBeforeInclude(t *testing.T) {
 	if !hasPasswordAuthBeforeInclude("PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
 		t.Fatal("expected true when PasswordAuthentication yes precedes Include")
 	}
+	if !hasPasswordAuthBeforeInclude("PasswordAuthentication=yes\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
+		t.Fatal("expected true when PasswordAuthentication=yes precedes Include")
+	}
 	if !hasPasswordAuthBeforeInclude("PubkeyAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n") {
 		t.Fatal("expected true when PubkeyAuthentication no precedes Include")
 	}
@@ -251,16 +370,32 @@ func TestParseAllSSHPortsFromConfig(t *testing.T) {
 }
 
 func TestValidateEffectiveSSHDKeyAuth(t *testing.T) {
-	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin prohibit-password\n", false); err != nil {
+	validDump := "pubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin prohibit-password\n"
+	if err := validateEffectiveSSHDKeyAuth(validDump, false); err != nil {
 		t.Fatalf("expected valid root prohibit-password config, got %v", err)
 	}
-	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication no\npermitrootlogin yes\n", true); err == nil {
+	if err := validateEffectiveSSHDKeyAuth("", false); err == nil {
+		t.Fatal("expected error on empty sshd -T output")
+	}
+	if err := validateEffectiveSSHDKeyAuth("passwordauthentication no\npermitrootlogin yes\n", false); err == nil {
+		t.Fatal("expected error when pubkeyauthentication is missing")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication no\npasswordauthentication no\npermitrootlogin yes\n", true); err == nil {
 		t.Fatal("expected error when pubkeyauthentication is no")
 	}
-	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin no\n", false); err == nil {
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npasswordauthentication yes\npermitrootlogin yes\n", false); err == nil {
+		t.Fatal("expected error when passwordauthentication is still yes")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication yes\n", false); err == nil {
+		t.Fatal("expected error when kbdinteractiveauthentication is yes")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npasswordauthentication no\nchallengeresponseauthentication yes\n", false); err == nil {
+		t.Fatal("expected error when challengeresponseauthentication is yes")
+	}
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npasswordauthentication no\npermitrootlogin no\n", false); err == nil {
 		t.Fatal("expected error when permitrootlogin is no without SUDO_USER")
 	}
-	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npermitrootlogin no\n", true); err != nil {
+	if err := validateEffectiveSSHDKeyAuth("pubkeyauthentication yes\npasswordauthentication no\npermitrootlogin no\n", true); err != nil {
 		t.Fatalf("expected valid config when permitrootlogin is no with non-root SUDO_USER, got %v", err)
 	}
 }
@@ -277,6 +412,10 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 	copy(overflowRaw[4:], "ssh-ed25519")
 	overflowKey := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(overflowRaw)
 
+	highBitRaw := make([]byte, 16)
+	binary.BigEndian.PutUint32(highBitRaw[:4], 0xffffffff)
+	highBitKey := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(highBitRaw)
+
 	tests := []struct {
 		name string
 		key  string
@@ -291,6 +430,7 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 		{"wire algorithm mismatch", mismatchedWire, false},
 		{"wire header only without key payload", noPayloadWire, false},
 		{"oversized 0x7fffffff algoLen (32-bit overflow check)", overflowKey, false},
+		{"oversized 0xffffffff algoLen (uint32 check)", highBitKey, false},
 		{"newline injection", validEd25519 + "\ncommand=\"id\" " + validRSA, false},
 		{"carriage return injection", validEd25519 + "\r", false},
 		{"control char injection", validEd25519 + "\x00", false},
@@ -357,6 +497,37 @@ func TestIsValidPort(t *testing.T) {
 	}
 }
 
+func TestIsReservedSSHPort(t *testing.T) {
+	reserved := []string{"3", "443", "0443", "8443", "9000", "10443", "40000"}
+	for _, p := range reserved {
+		if !isReservedSSHPort(p) {
+			t.Errorf("expected %q to be reserved", p)
+		}
+	}
+	allowed := []string{"22", "2222", "9049", "65535", "", "abc", "0"}
+	for _, p := range allowed {
+		if isReservedSSHPort(p) {
+			t.Errorf("expected %q NOT to be reserved", p)
+		}
+	}
+}
+
+func TestUFWHasAllowPortTCP(t *testing.T) {
+	status := "Status: active\n\nTo                         Action      From\n--                         ------      ----\n2222/tcp                   ALLOW       Anywhere\n6379/tcp                   DENY        Anywhere\n443                        ALLOW       Anywhere\n"
+	if !ufwHasAllowPortTCP(status, "2222") {
+		t.Fatal("expected 2222/tcp ALLOW to be detected")
+	}
+	if !ufwHasAllowPortTCP(status, "02222") {
+		t.Fatal("expected normalized 02222/tcp ALLOW to be detected")
+	}
+	if ufwHasAllowPortTCP(status, "6379") {
+		t.Fatal("expected 6379/tcp DENY not to match ALLOW")
+	}
+	if ufwHasAllowPortTCP(status, "9049") {
+		t.Fatal("expected absent 9049/tcp not to match")
+	}
+}
+
 func TestParseSelection(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -416,6 +587,20 @@ func TestGenerateRandomString(t *testing.T) {
 	}
 }
 
+func TestNewHTTPClientTLSMinVersion(t *testing.T) {
+	c := newHTTPClient(5 * time.Second)
+	if c.Timeout != 5*time.Second {
+		t.Fatalf("Timeout = %v, want 5s", c.Timeout)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.TLSClientConfig == nil {
+		t.Fatal("expected cloned *http.Transport with TLSClientConfig")
+	}
+	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("TLS MinVersion = %x, want >= TLS 1.2", tr.TLSClientConfig.MinVersion)
+	}
+}
+
 func TestFormatPanelURL(t *testing.T) {
 	if got := formatPanelURL("203.0.113.10", "abc123"); got != "http://203.0.113.10:3/abc123/" {
 		t.Fatalf("unexpected IPv4 URL: %s", got)
@@ -452,7 +637,7 @@ func TestEnsureFstabSwapContent(t *testing.T) {
 	}
 }
 
-func TestHasZramContent(t *testing.T) {
+func TestHasZramContentAndSwapPermDenied(t *testing.T) {
 	if !hasZramContent("Filename\tType\n/dev/zram0\tpartition\n") {
 		t.Fatal("expected true for /dev/zram0")
 	}
@@ -461,6 +646,16 @@ func TestHasZramContent(t *testing.T) {
 	}
 	if hasZramContent("/my-zram-backup file\n") {
 		t.Fatal("expected false for non-/dev/zram substring")
+	}
+
+	if !isSwapPermissionDenied("swapon: /swapfile: swapon failed: Operation not permitted") {
+		t.Fatal("expected Operation not permitted to be detected")
+	}
+	if !isSwapPermissionDenied("Permission denied") {
+		t.Fatal("expected Permission denied to be detected")
+	}
+	if isSwapPermissionDenied("swapon: /swapfile: swapon failed: Invalid argument") {
+		t.Fatal("expected Invalid argument not to be treated as permission denied")
 	}
 }
 
@@ -540,6 +735,9 @@ func TestIsValidScriptContent(t *testing.T) {
 	if !isValidScriptContent([]byte("#!/bin/bash\necho ok\n")) {
 		t.Fatal("expected valid bash script to pass")
 	}
+	if isValidScriptContent([]byte("#!/bin/bash\n\x00echo bad\n")) {
+		t.Fatal("expected script containing NUL byte to fail")
+	}
 	if isValidScriptContent([]byte("<html><body>404 Not Found</body></html>")) {
 		t.Fatal("expected HTML error page to fail")
 	}
@@ -597,15 +795,88 @@ func TestOptimalConntrackMax(t *testing.T) {
 }
 
 func TestUpdateFail2BanSSHPort(t *testing.T) {
-	in := "[sshd]\nenabled = true\nbackend = systemd\nport = 22\nmaxretry = 5\n"
-	got, changed := updateFail2BanSSHPort(in, "9049")
-	if !changed {
-		t.Fatal("expected fail2ban port to change")
+	t.Run("single sshd section and idempotency", func(t *testing.T) {
+		in := "[sshd]\nenabled = true\nbackend = systemd\nport = 22\nmaxretry = 5\n"
+		got, changed := updateFail2BanSSHPort(in, "9049")
+		if !changed {
+			t.Fatal("expected fail2ban port to change")
+		}
+		if !strings.Contains(got, "port = 9049\n") || strings.Contains(got, "port = 22\n") {
+			t.Fatalf("unexpected jail config:\n%s", got)
+		}
+		if _, changedAgain := updateFail2BanSSHPort(got, "9049"); changedAgain {
+			t.Fatal("expected idempotent no-op when port already matches")
+		}
+	})
+
+	t.Run("preserves non-sshd sections", func(t *testing.T) {
+		in := "[DEFAULT]\nport = 0:65535\n\n[sshd]\nenabled = true\nport = 22\n\n[nginx-http-auth]\nenabled = true\nport = http,https\n"
+		got, changed := updateFail2BanSSHPort(in, "9049")
+		if !changed {
+			t.Fatal("expected sshd port to change")
+		}
+		if !strings.Contains(got, "port = 0:65535\n") {
+			t.Fatalf("DEFAULT port was clobbered:\n%s", got)
+		}
+		if !strings.Contains(got, "port = http,https\n") {
+			t.Fatalf("nginx-http-auth port was clobbered:\n%s", got)
+		}
+		if !strings.Contains(got, "[sshd]\nenabled = true\nport = 9049\n") {
+			t.Fatalf("sshd port was not updated cleanly:\n%s", got)
+		}
+	})
+
+	t.Run("inserts port when missing from sshd section", func(t *testing.T) {
+		in := "[sshd]\nenabled = true\n\n[nginx]\nport = 80\n"
+		got, changed := updateFail2BanSSHPort(in, "2222")
+		if !changed {
+			t.Fatal("expected port to be inserted into [sshd]")
+		}
+		want := "[sshd]\nenabled = true\nport = 2222\n\n[nginx]\nport = 80\n"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("no sshd section is untouched", func(t *testing.T) {
+		in := "[nginx]\nenabled = true\nport = 80\n"
+		got, changed := updateFail2BanSSHPort(in, "2222")
+		if changed || got != in {
+			t.Fatalf("expected no change when [sshd] absent, got changed=%v:\n%s", changed, got)
+		}
+	})
+}
+
+func TestMessagesParity(t *testing.T) {
+	check := func(name string, m Messages) {
+		v := reflect.ValueOf(m)
+		typ := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			fname := typ.Field(i).Name
+			switch f.Kind() {
+			case reflect.String:
+				s := f.String()
+				if s == "" {
+					t.Errorf("%s.%s is empty", name, fname)
+				}
+				if strings.Contains(s, "/6]") {
+					t.Errorf("%s.%s still contains legacy [/6] fraction: %q", name, fname, s)
+				}
+			case reflect.Array:
+				for j := 0; j < f.Len(); j++ {
+					opt := f.Index(j).String()
+					prefix := strconv.Itoa(j+1) + ". "
+					if !strings.HasPrefix(opt, prefix) {
+						t.Errorf("%s.MenuOptions[%d] = %q, want prefix %q", name, j, opt, prefix)
+					}
+				}
+			}
+		}
+		if !strings.HasPrefix(m.MenuOption0, "0. ") {
+			t.Errorf("%s.MenuOption0 = %q, want prefix \"0. \"", name, m.MenuOption0)
+		}
 	}
-	if !strings.Contains(got, "port = 9049\n") || strings.Contains(got, "port = 22\n") {
-		t.Fatalf("unexpected jail config:\n%s", got)
-	}
-	if _, changedAgain := updateFail2BanSSHPort(got, "9049"); changedAgain {
-		t.Fatal("expected idempotent no-op when port already matches")
-	}
+	check("ruMsgs", ruMsgs)
+	check("enMsgs", enMsgs)
 }

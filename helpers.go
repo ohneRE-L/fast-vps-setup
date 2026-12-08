@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -11,24 +12,30 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
+const sshdDelim = `(?:[\t ]*=[\t ]*|[\t ]+)`
+
 var (
-	reActiveSSHDInclude      = regexp.MustCompile(`(?im)^[\t ]*Include\b.*sshd_config\.d/(?:\*(?:\.conf)?|00-[^\s]+)`)
-	reActivePortDirective    = regexp.MustCompile(`(?im)^[\t ]*Port\b.*$`)
-	reAnyPortDirective       = regexp.MustCompile(`(?im)^[\t ]*#?[\t ]*Port\s+\d+\b.*$`)
-	reActivePortValue        = regexp.MustCompile(`(?im)^[\t ]*Port\s+(\d+)\b`)
-	reMatchBlock             = regexp.MustCompile(`(?im)^[\t ]*Match\b`)
-	reDashWithSpaces         = regexp.MustCompile(`\s*-\s*`)
-	reActiveAuthBeforeInc    = regexp.MustCompile(`(?im)^[\t ]*(?:(?:PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)\s+yes|PubkeyAuthentication\s+no)\b`)
+	reActiveSSHDInclude      = regexp.MustCompile(`(?im)^[\t ]*Include` + sshdDelim + `[^#\r\n]*sshd_config\.d/(?:\*|0\*|00-\*)(?:\.conf)?(?:[\t "#\r]|$)`)
+	reActivePortDirective    = regexp.MustCompile(`(?im)^[\t ]*Port` + sshdDelim + `[^\r\n]*$`)
+	reActiveNumericPort      = regexp.MustCompile(`(?im)^[\t ]*Port` + sshdDelim + `\d+\b[^\r\n]*$`)
+	reAnyPortDirective       = regexp.MustCompile(`(?im)^[\t ]*#?[\t ]*Port` + sshdDelim + `\d+\b[^\r\n]*$`)
+	reActivePortValue        = regexp.MustCompile(`(?im)^[\t ]*Port` + sshdDelim + `(\d+)\b`)
+	reMatchBlock             = regexp.MustCompile(`(?im)^[\t ]*Match` + sshdDelim + `[^\r\n]+`)
+	reDashWithSpaces         = regexp.MustCompile(`[\t ]*-[\t ]*`)
+	reWeakAuthDirective      = regexp.MustCompile(`(?im)^[\t ]*(?:(?:PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)` + sshdDelim + `yes|PubkeyAuthentication` + sshdDelim + `no)\b[^\r\n]*$`)
 	reSSHSocketListenPortEnd = regexp.MustCompile(`(?:^|:)(\d+)$`)
-	rePubkeyAuthEffective    = regexp.MustCompile(`(?im)^[\t ]*pubkeyauthentication\s+(\S+)`)
-	rePermitRootEffective    = regexp.MustCompile(`(?im)^[\t ]*permitrootlogin\s+(\S+)`)
-	reFail2BanPort           = regexp.MustCompile(`(?im)^[\t ]*port\s*=.*$`)
+	rePubkeyAuthEffective    = regexp.MustCompile(`(?im)^[\t ]*pubkeyauthentication[\t ]+(\S+)`)
+	rePasswordAuthEffective  = regexp.MustCompile(`(?im)^[\t ]*passwordauthentication[\t ]+(\S+)`)
+	reKbdInteractiveEff      = regexp.MustCompile(`(?im)^[\t ]*kbdinteractiveauthentication[\t ]+(\S+)`)
+	reChallengeRespEff       = regexp.MustCompile(`(?im)^[\t ]*challengeresponseauthentication[\t ]+(\S+)`)
+	rePermitRootEffective    = regexp.MustCompile(`(?im)^[\t ]*permitrootlogin[\t ]+(\S+)`)
 )
 
 var validSSHKeyTypes = map[string]bool{
@@ -39,6 +46,80 @@ var validSSHKeyTypes = map[string]bool{
 	"ecdsa-sha2-nistp521":                true,
 	"sk-ssh-ed25519@openssh.com":         true,
 	"sk-ecdsa-sha2-nistp256@openssh.com": true,
+}
+
+type fileSnapshot struct {
+	path    string
+	existed bool
+	data    []byte
+	perm    os.FileMode
+}
+
+type fileRollback struct {
+	snaps []fileSnapshot
+	seen  map[string]bool
+}
+
+func (r *fileRollback) snapshot(path string, defaultPerm os.FileMode) error {
+	if r.seen == nil {
+		r.seen = make(map[string]bool)
+	}
+	if r.seen[path] {
+		return nil
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			r.seen[path] = true
+			r.snaps = append(r.snaps, fileSnapshot{path: path, existed: false, perm: defaultPerm})
+			return nil
+		}
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to modify non-regular path %s (%s)", path, fi.Mode())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	r.seen[path] = true
+	r.snaps = append(r.snaps, fileSnapshot{
+		path:    path,
+		existed: true,
+		data:    data,
+		perm:    fi.Mode().Perm(),
+	})
+	return nil
+}
+
+func (r *fileRollback) WriteFile(path string, data []byte, perm os.FileMode) error {
+	if err := r.snapshot(path, perm); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, perm)
+}
+
+func (r *fileRollback) Remove(path string) error {
+	if err := r.snapshot(path, 0644); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (r *fileRollback) Rollback() {
+	for i := len(r.snaps) - 1; i >= 0; i-- {
+		s := r.snaps[i]
+		if s.existed {
+			_ = os.WriteFile(s.path, s.data, s.perm)
+			_ = os.Chmod(s.path, s.perm)
+		} else {
+			_ = os.Remove(s.path)
+		}
+	}
 }
 
 func isSSHSocketActive(activeOut, enabledOut string) bool {
@@ -80,13 +161,30 @@ func commentActivePorts(cfg string) (string, bool) {
 	return updated, updated != cfg
 }
 
+func commentWeakSSHDAuthDirectives(cfg string) (string, bool) {
+	globalPart, matchPart, hasMatch := splitAtFirstMatch(cfg)
+	if !reWeakAuthDirective.MatchString(globalPart) {
+		return cfg, false
+	}
+	updatedGlobal := reWeakAuthDirective.ReplaceAllStringFunc(globalPart, func(line string) string {
+		return "#" + line
+	})
+	if hasMatch {
+		if updatedGlobal != "" && !strings.HasSuffix(updatedGlobal, "\n") {
+			updatedGlobal += "\n"
+		}
+		out := updatedGlobal + matchPart
+		return out, out != cfg
+	}
+	return updatedGlobal, updatedGlobal != cfg
+}
+
 func updateSSHDConfigPort(cfg, port string) string {
 	globalPart, matchPart, hasMatch := splitAtFirstMatch(cfg)
 
-	reActive := regexp.MustCompile(`(?im)^[\t ]*Port\s+\d+\b.*$`)
-	if reActive.MatchString(globalPart) {
+	if reActiveNumericPort.MatchString(globalPart) {
 		replaced := false
-		globalPart = reActive.ReplaceAllStringFunc(globalPart, func(line string) string {
+		globalPart = reActiveNumericPort.ReplaceAllStringFunc(globalPart, func(line string) string {
 			if !replaced {
 				replaced = true
 				return "Port " + port
@@ -116,7 +214,7 @@ func updateSSHDConfigPort(cfg, port string) string {
 }
 
 func setGlobalDirectiveValue(globalPart, directive, value string) string {
-	reActive := regexp.MustCompile(`(?im)^[\t ]*` + regexp.QuoteMeta(directive) + `\s+(?:yes|no)\b.*$`)
+	reActive := regexp.MustCompile(`(?im)^[\t ]*` + regexp.QuoteMeta(directive) + sshdDelim + `(?:yes|no)\b[^\r\n]*$`)
 	if reActive.MatchString(globalPart) {
 		replaced := false
 		return reActive.ReplaceAllStringFunc(globalPart, func(line string) string {
@@ -128,7 +226,7 @@ func setGlobalDirectiveValue(globalPart, directive, value string) string {
 		})
 	}
 
-	reAny := regexp.MustCompile(`(?im)^[\t ]*#?[\t ]*` + regexp.QuoteMeta(directive) + `\s+(?:yes|no)\b.*$`)
+	reAny := regexp.MustCompile(`(?im)^[\t ]*#?[\t ]*` + regexp.QuoteMeta(directive) + sshdDelim + `(?:yes|no)\b[^\r\n]*$`)
 	if reAny.MatchString(globalPart) {
 		replaced := false
 		return reAny.ReplaceAllStringFunc(globalPart, func(line string) string {
@@ -154,10 +252,10 @@ func updateLegacySSHDPasswordAuth(cfg string, useKbdInteractive bool) string {
 	globalPart = setGlobalDirectiveNo(globalPart, "PasswordAuthentication")
 	if useKbdInteractive {
 		globalPart = setGlobalDirectiveNo(globalPart, "KbdInteractiveAuthentication")
-		reActiveChallenge := regexp.MustCompile(`(?im)^[\t ]*ChallengeResponseAuthentication\s+yes\b.*$`)
+		reActiveChallenge := regexp.MustCompile(`(?im)^[\t ]*ChallengeResponseAuthentication` + sshdDelim + `yes\b[^\r\n]*$`)
 		globalPart = reActiveChallenge.ReplaceAllString(globalPart, "ChallengeResponseAuthentication no")
 	} else {
-		reActiveKbd := regexp.MustCompile(`(?im)^[\t ]*KbdInteractiveAuthentication\b.*$`)
+		reActiveKbd := regexp.MustCompile(`(?im)^[\t ]*KbdInteractiveAuthentication` + sshdDelim + `[^\r\n]*$`)
 		globalPart = reActiveKbd.ReplaceAllStringFunc(globalPart, func(line string) string {
 			return "#" + line
 		})
@@ -180,7 +278,7 @@ func hasPasswordAuthBeforeInclude(cfg string) bool {
 		return false
 	}
 	beforeInclude := globalPart[:includeLoc[0]]
-	return reActiveAuthBeforeInc.MatchString(beforeInclude)
+	return reWeakAuthDirective.MatchString(beforeInclude)
 }
 
 func parseAllSSHPortsFromConfig(cfg string) []string {
@@ -209,10 +307,30 @@ func parseSSHPortFromConfig(cfg string) string {
 }
 
 func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
-	if m := rePubkeyAuthEffective.FindStringSubmatch(sshdTOutput); len(m) > 1 {
-		if !strings.EqualFold(m[1], "yes") {
-			return fmt.Errorf("effective PubkeyAuthentication is %q (expected yes)", m[1])
+	if strings.TrimSpace(sshdTOutput) == "" {
+		return fmt.Errorf("empty sshd -T output")
+	}
+	mPub := rePubkeyAuthEffective.FindStringSubmatch(sshdTOutput)
+	if len(mPub) < 2 || !strings.EqualFold(mPub[1], "yes") {
+		got := "<missing>"
+		if len(mPub) > 1 {
+			got = mPub[1]
 		}
+		return fmt.Errorf("effective PubkeyAuthentication is %q (expected yes)", got)
+	}
+	mPass := rePasswordAuthEffective.FindStringSubmatch(sshdTOutput)
+	if len(mPass) < 2 || !strings.EqualFold(mPass[1], "no") {
+		got := "<missing>"
+		if len(mPass) > 1 {
+			got = mPass[1]
+		}
+		return fmt.Errorf("effective PasswordAuthentication is %q (expected no)", got)
+	}
+	if mKbd := reKbdInteractiveEff.FindStringSubmatch(sshdTOutput); len(mKbd) > 1 && strings.EqualFold(mKbd[1], "yes") {
+		return fmt.Errorf("effective KbdInteractiveAuthentication is %q (expected no)", mKbd[1])
+	}
+	if mChal := reChallengeRespEff.FindStringSubmatch(sshdTOutput); len(mChal) > 1 && strings.EqualFold(mChal[1], "yes") {
+		return fmt.Errorf("effective ChallengeResponseAuthentication is %q (expected no)", mChal[1])
 	}
 	if !hasSudoUser {
 		if m := rePermitRootEffective.FindStringSubmatch(sshdTOutput); len(m) > 1 {
@@ -231,8 +349,7 @@ func parseSSHSocketListenPort(showOutput string) string {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		for _, field := range fields {
+		for _, field := range strings.Fields(line) {
 			if match := reSSHSocketListenPortEnd.FindStringSubmatch(field); len(match) > 1 {
 				if isValidPort(match[1]) {
 					port, _ := strconv.Atoi(match[1])
@@ -292,13 +409,33 @@ func generateRandomString(n int) (string, error) {
 	return string(ret), nil
 }
 
+func newHTTPClient(timeout time.Duration) *http.Client {
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		cfg := transport.TLSClientConfig.Clone()
+		cfg.MinVersion = tls.VersionTLS12
+		transport.TLSClientConfig = cfg
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
+
 func getIP() string {
 	services := []string{
 		"https://api.ipify.org",
 		"https://ifconfig.me/ip",
 		"https://icanhazip.com",
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := newHTTPClient(3 * time.Second)
 	for _, s := range services {
 		resp, err := client.Get(s)
 		if err != nil {
@@ -337,6 +474,34 @@ func isValidPort(p string) bool {
 	return port >= 1 && port <= 65535
 }
 
+func isReservedSSHPort(port string) bool {
+	if !isValidPort(port) {
+		return false
+	}
+	p, _ := strconv.Atoi(port)
+	switch p {
+	case 3, 443, 8443, 9000, 10443, 40000:
+		return true
+	default:
+		return false
+	}
+}
+
+func ufwHasAllowPortTCP(ufwStatus, port string) bool {
+	if !isValidPort(port) {
+		return false
+	}
+	p, _ := strconv.Atoi(port)
+	target := strconv.Itoa(p) + "/tcp"
+	for _, line := range strings.Split(ufwStatus, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == target && strings.EqualFold(fields[1], "ALLOW") {
+			return true
+		}
+	}
+	return false
+}
+
 func isValidSSHPublicKey(k string) bool {
 	k = strings.Trim(k, " \t")
 	if k == "" {
@@ -363,11 +528,11 @@ func isValidSSHPublicKey(k string) bool {
 		return false
 	}
 
-	algoLen := int(binary.BigEndian.Uint32(decoded[:4]))
-	if algoLen <= 0 || uint64(algoLen) >= uint64(len(decoded)-4) {
+	algoLen := binary.BigEndian.Uint32(decoded[:4])
+	if algoLen == 0 || uint64(algoLen) >= uint64(len(decoded)-4) {
 		return false
 	}
-	return string(decoded[4:4+algoLen]) == keyType
+	return string(decoded[4:4+int(algoLen)]) == keyType
 }
 
 func hasAuthorizedKey(authKeysContent, key string) bool {
@@ -471,6 +636,11 @@ func hasZramContent(content string) bool {
 	return strings.Contains(content, "/dev/zram")
 }
 
+func isSwapPermissionDenied(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "permission denied")
+}
+
 func hasFstabSwapEntry(fstabContent string) bool {
 	for _, rawLine := range strings.Split(fstabContent, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -496,6 +666,9 @@ func ensureFstabSwapContent(fstabContent string) (string, bool) {
 }
 
 func isValidScriptContent(data []byte) bool {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
 	trimmed := bytes.TrimSpace(data)
 	return len(trimmed) > 0 && bytes.HasPrefix(trimmed, []byte("#!"))
 }
@@ -547,9 +720,60 @@ func parseOptimalConntrackMax(meminfoContent string, curMax int) int {
 }
 
 func updateFail2BanSSHPort(cfg, port string) (string, bool) {
-	if !reFail2BanPort.MatchString(cfg) {
+	lines := strings.Split(cfg, "\n")
+	inSSHD := false
+	sshdFound := false
+	insertAfterIdx := -1
+	portUpdated := false
+
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if end := strings.IndexByte(trimmed, ']'); end > 0 {
+				secName := strings.TrimSpace(trimmed[1:end])
+				inSSHD = strings.EqualFold(secName, "sshd")
+				if inSSHD && !sshdFound {
+					sshdFound = true
+					insertAfterIdx = i
+				}
+			}
+			continue
+		}
+		if !inSSHD {
+			continue
+		}
+		insertAfterIdx = i
+		eq := strings.IndexByte(trimmed, '=')
+		if eq > 0 && strings.EqualFold(strings.TrimSpace(trimmed[:eq]), "port") {
+			suffix := ""
+			if strings.HasSuffix(rawLine, "\r") {
+				suffix = "\r"
+			}
+			if !portUpdated {
+				indent := rawLine[:len(rawLine)-len(strings.TrimLeft(rawLine, " \t"))]
+				lines[i] = indent + "port = " + port + suffix
+				portUpdated = true
+			} else {
+				lines[i] = "#" + rawLine
+			}
+		}
+	}
+
+	if !sshdFound {
 		return cfg, false
 	}
-	updated := reFail2BanPort.ReplaceAllString(cfg, "port = "+port)
+	if !portUpdated {
+		suffix := ""
+		if strings.HasSuffix(lines[insertAfterIdx], "\r") {
+			suffix = "\r"
+		}
+		newLine := "port = " + port + suffix
+		lines = append(lines[:insertAfterIdx+1], append([]string{newLine}, lines[insertAfterIdx+1:]...)...)
+	}
+
+	updated := strings.Join(lines, "\n")
 	return updated, updated != cfg
 }

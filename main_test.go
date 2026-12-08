@@ -5,12 +5,12 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func TestLinuxSSHConfigHelpersEndToEnd(t *testing.T) {
-	// Verify real production helpers chained together as used by applySSHPort & setupSSHKey
 	cfg := "Port 22\nPasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n"
 	if !hasActiveSSHDInclude(cfg) {
 		t.Fatal("expected active Include to be detected")
@@ -30,6 +30,12 @@ func TestLinuxSSHConfigHelpersEndToEnd(t *testing.T) {
 	secured := updateLegacySSHDPasswordAuth(commented, true)
 	if hasPasswordAuthBeforeInclude(secured) {
 		t.Fatalf("PasswordAuthentication yes still active before Include:\n%s", secured)
+	}
+
+	dropIn := "PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n"
+	neutralized, dropChanged := commentWeakSSHDAuthDirectives(dropIn)
+	if !dropChanged || hasPasswordAuthBeforeInclude(neutralized+"Include /etc/ssh/sshd_config.d/*.conf\n") {
+		t.Fatalf("drop-in weak auth not neutralized:\n%s", neutralized)
 	}
 }
 
@@ -80,7 +86,6 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 	if err := writeAuthorizedKeyToHome(home, uid, gid, key); err != nil {
 		t.Fatalf("writeAuthorizedKeyToHome failed: %v", err)
 	}
-	// Idempotency check
 	if err := writeAuthorizedKeyToHome(home, uid, gid, key); err != nil {
 		t.Fatalf("second writeAuthorizedKeyToHome failed: %v", err)
 	}
@@ -107,5 +112,19 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 	}
 	if err := writeAuthorizedKeyToHome(badHome, uid, gid, key); err == nil {
 		t.Fatal("expected error when authorized_keys is a symlink")
+	}
+
+	// FIFO DoS check: named pipe authorized_keys must be rejected immediately without blocking
+	fifoHome := t.TempDir()
+	fifoSSH := filepath.Join(fifoHome, ".ssh")
+	if err := os.Mkdir(fifoSSH, 0700); err != nil {
+		t.Fatalf("mkdir fifo .ssh failed: %v", err)
+	}
+	fifoPath := filepath.Join(fifoSSH, "authorized_keys")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatalf("mkfifo failed: %v", err)
+	}
+	if err := writeAuthorizedKeyToHome(fifoHome, uid, gid, key); err == nil {
+		t.Fatal("expected error when authorized_keys is a FIFO named pipe")
 	}
 }

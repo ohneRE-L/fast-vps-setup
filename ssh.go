@@ -1,0 +1,546 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+func runSSHDTestDump(targetUser string) ([]byte, error) {
+	_ = os.MkdirAll("/run/sshd", 0755)
+	if targetUser == "" {
+		targetUser = "root"
+	}
+	out, err := exec.Command("sshd", "-T", "-C", fmt.Sprintf("user=%s,host=localhost,addr=127.0.0.1", targetUser)).Output()
+	if err == nil {
+		return out, nil
+	}
+	return exec.Command("sshd", "-T").Output()
+}
+
+func restartSSHDaemon() error {
+	if err := exec.Command("systemctl", "restart", "sshd").Run(); err == nil {
+		return nil
+	}
+	return run("systemctl", "restart", "ssh")
+}
+
+func getCurrentSSHPort() string {
+	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
+	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
+	if isSSHSocketActive(string(outActive), string(outEnabled)) {
+		if listenOut, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output(); err == nil {
+			if port := parseSSHSocketListenPort(string(listenOut)); port != "" {
+				return port
+			}
+		}
+		if matches, err := filepath.Glob("/etc/systemd/system/ssh.socket.d/*.conf"); err == nil {
+			sort.Strings(matches)
+			var combined strings.Builder
+			for _, m := range matches {
+				if data, err := os.ReadFile(m); err == nil {
+					combined.Write(data)
+					combined.WriteByte('\n')
+				}
+			}
+			if port := parseSSHSocketDropInPort(combined.String()); port != "" {
+				return port
+			}
+		}
+	}
+
+	if out, err := runSSHDTestDump("root"); err == nil {
+		if port := parseSSHPortFromConfig(string(out)); port != "" {
+			return port
+		}
+	}
+
+	data, mainErr := os.ReadFile("/etc/ssh/sshd_config")
+	if mainErr != nil || hasActiveSSHDInclude(string(data)) {
+		if matches, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+			sort.Strings(matches)
+			for _, p := range matches {
+				if dropData, err := os.ReadFile(p); err == nil {
+					if port := parseSSHPortFromConfig(string(dropData)); port != "" {
+						return port
+					}
+				}
+			}
+		}
+	}
+
+	if mainErr != nil {
+		return "22"
+	}
+	if port := parseSSHPortFromConfig(string(data)); port != "" {
+		return port
+	}
+	return "22"
+}
+
+func applySSHPort(port, prevPort string) error {
+	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
+	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
+
+	dropInPath := "/etc/ssh/sshd_config.d/00-port.conf"
+	legacyDropInPath := "/etc/ssh/sshd_config.d/99-port.conf"
+
+	var rb fileRollback
+
+	if useDropIn {
+		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
+			return fmt.Errorf("failed to create /etc/ssh/sshd_config.d: %w", err)
+		}
+		if err := rb.WriteFile(dropInPath, []byte("Port "+port+"\n"), 0644); err != nil {
+			rb.Rollback()
+			return fmt.Errorf("failed to write %s: %w", dropInPath, err)
+		}
+		if err := rb.Remove(legacyDropInPath); err != nil {
+			rb.Rollback()
+			return fmt.Errorf("failed to remove %s: %w", legacyDropInPath, err)
+		}
+
+		if mainCfgErr == nil {
+			if newCfg, changed := commentActivePorts(string(prevMainCfg)); changed {
+				if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
+					rb.Rollback()
+					return fmt.Errorf("failed to comment out old Port in /etc/ssh/sshd_config: %w", err)
+				}
+			}
+			if dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+				for _, p := range dropIns {
+					if p == dropInPath {
+						continue
+					}
+					if dData, err := os.ReadFile(p); err == nil {
+						if updatedDropIn, changed := commentActivePorts(string(dData)); changed {
+							if err := rb.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
+								rb.Rollback()
+								return fmt.Errorf("failed to comment out old Port in %s: %w", p, err)
+							}
+						}
+					}
+				}
+			}
+		}
+	} else {
+		if err := rb.Remove(dropInPath); err != nil {
+			rb.Rollback()
+			return fmt.Errorf("failed to remove %s: %w", dropInPath, err)
+		}
+		if err := rb.Remove(legacyDropInPath); err != nil {
+			rb.Rollback()
+			return fmt.Errorf("failed to remove %s: %w", legacyDropInPath, err)
+		}
+		cfgStr := string(prevMainCfg)
+		newCfg := updateSSHDConfigPort(cfgStr, port)
+		if newCfg != cfgStr {
+			if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
+				rb.Rollback()
+				return fmt.Errorf("failed to write /etc/ssh/sshd_config: %w", err)
+			}
+		}
+	}
+
+	// Validate syntax (sshd -t) and effective port (sshd -T) before touching UFW or restarting daemons
+	_ = os.MkdirAll("/run/sshd", 0755)
+	if out, err := exec.Command("sshd", "-t").CombinedOutput(); err != nil {
+		rb.Rollback()
+		return fmt.Errorf("sshd -t failed, changes rolled back: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if outT, err := runSSHDTestDump("root"); err == nil {
+		ports := parseAllSSHPortsFromConfig(string(outT))
+		if len(ports) > 0 && (len(ports) != 1 || ports[0] != port) {
+			rb.Rollback()
+			return fmt.Errorf("sshd -T effective ports %v do not match %s, changes rolled back", ports, port)
+		}
+	}
+
+	// Open new port in active UFW before restarting SSH to prevent mid-session lockout; clean up on rollback
+	ufwActive := false
+	ufwRuleAdded := false
+	ufwCmd := exec.Command("ufw", "status")
+	ufwCmd.Env = append(os.Environ(), "LC_ALL=C")
+	if ufwStatus, err := ufwCmd.Output(); err == nil && strings.Contains(string(ufwStatus), "Status: active") {
+		ufwActive = true
+		alreadyAllowed := ufwHasAllowPortTCP(string(ufwStatus), port)
+		if err := run("ufw", "prepend", "allow", port+"/tcp", "comment", "SSH"); err != nil {
+			if err := run("ufw", "allow", port+"/tcp", "comment", "SSH"); err != nil {
+				rb.Rollback()
+				return fmt.Errorf("failed to allow SSH port %s in active UFW: %w", port, err)
+			}
+		}
+		ufwRuleAdded = !alreadyAllowed && port != prevPort
+		_ = run("ufw", "reload")
+	}
+	cleanupUFWOnRollback := func() {
+		if ufwRuleAdded {
+			deleteUFWSSHPort(port)
+			_ = run("ufw", "reload")
+		}
+	}
+
+	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
+	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
+
+	if isSSHSocketActive(string(outActive), string(outEnabled)) {
+		sshWasActive := isServiceActive("ssh")
+		sshdWasActive := !sshWasActive && isServiceActive("sshd")
+
+		if err := os.MkdirAll("/etc/systemd/system/ssh.socket.d", 0755); err != nil {
+			rb.Rollback()
+			cleanupUFWOnRollback()
+			return fmt.Errorf("failed to create ssh.socket.d: %w", err)
+		}
+		listenConfPath := "/etc/systemd/system/ssh.socket.d/listen.conf"
+		overridePath := "/etc/systemd/system/ssh.socket.d/override.conf"
+		data := fmt.Sprintf("[Socket]\nListenStream=\nListenStream=%s\n", port)
+		if err := rb.WriteFile(listenConfPath, []byte(data), 0644); err != nil {
+			rb.Rollback()
+			cleanupUFWOnRollback()
+			return fmt.Errorf("failed to write ssh.socket listen.conf: %w", err)
+		}
+		if err := rb.Remove(overridePath); err != nil {
+			rb.Rollback()
+			cleanupUFWOnRollback()
+			return fmt.Errorf("failed to remove ssh.socket override.conf: %w", err)
+		}
+
+		// Restore all sshd_config and ssh.socket.d files BEFORE daemon-reload so Ubuntu 24.04
+		// sshd-socket-generator regenerates addresses from the restored port configuration.
+		rollbackSocket := func() {
+			rb.Rollback()
+			_ = run("systemctl", "daemon-reload")
+			_ = exec.Command("systemctl", "restart", "ssh.socket").Run()
+			if sshWasActive {
+				_ = exec.Command("systemctl", "restart", "ssh").Run()
+			} else if sshdWasActive {
+				_ = exec.Command("systemctl", "restart", "sshd").Run()
+			}
+			cleanupUFWOnRollback()
+		}
+
+		if err := run("systemctl", "daemon-reload"); err != nil {
+			rollbackSocket()
+			return fmt.Errorf("systemctl daemon-reload failed: %w", err)
+		}
+		if err := run("systemctl", "restart", "ssh.socket"); err != nil {
+			rollbackSocket()
+			return fmt.Errorf("systemctl restart ssh.socket failed: %w", err)
+		}
+		if sshWasActive {
+			if err := run("systemctl", "restart", "ssh"); err != nil {
+				rollbackSocket()
+				return fmt.Errorf("systemctl restart ssh failed: %w", err)
+			}
+		} else if sshdWasActive {
+			if err := run("systemctl", "restart", "sshd"); err != nil {
+				rollbackSocket()
+				return fmt.Errorf("systemctl restart sshd failed: %w", err)
+			}
+		}
+	} else {
+		if err := restartSSHDaemon(); err != nil {
+			rb.Rollback()
+			_ = restartSSHDaemon()
+			cleanupUFWOnRollback()
+			return fmt.Errorf("failed to restart sshd/ssh: %w", err)
+		}
+	}
+
+	if ufwActive && prevPort != "" && prevPort != port {
+		deleteUFWSSHPort(prevPort)
+		_ = run("ufw", "reload")
+	}
+	return nil
+}
+
+func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
+	if homeDir == "" || !filepath.IsAbs(homeDir) {
+		return fmt.Errorf("invalid home directory %q", homeDir)
+	}
+	homeFi, err := os.Lstat(homeDir)
+	if err != nil {
+		return fmt.Errorf("cannot stat home directory %s: %w", homeDir, err)
+	}
+	if homeFi.Mode()&os.ModeSymlink != 0 || !homeFi.IsDir() {
+		return fmt.Errorf("home path %s is not a regular directory", homeDir)
+	}
+
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if fi, err := os.Lstat(sshDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("%s is a symlink or not a directory", sshDir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Mkdir(sshDir, 0700); err != nil {
+			return fmt.Errorf("failed to create %s: %w", sshDir, err)
+		}
+	} else {
+		return fmt.Errorf("failed to stat %s: %w", sshDir, err)
+	}
+	if err := os.Chmod(sshDir, 0700); err != nil {
+		return fmt.Errorf("failed to chmod %s: %w", sshDir, err)
+	}
+	if err := os.Chown(sshDir, uid, gid); err != nil {
+		return fmt.Errorf("failed to chown %s: %w", sshDir, err)
+	}
+
+	authPath := filepath.Join(sshDir, "authorized_keys")
+	if fi, err := os.Lstat(authPath); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file (%s)", authPath, fi.Mode())
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to stat %s: %w", authPath, err)
+	}
+
+	var authKeys []byte
+	if rf, err := os.OpenFile(authPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
+		rfi, statErr := rf.Stat()
+		if statErr != nil || !rfi.Mode().IsRegular() {
+			_ = rf.Close()
+			return fmt.Errorf("%s is not a regular file", authPath)
+		}
+		authKeys, err = io.ReadAll(rf)
+		_ = rf.Close()
+		if err != nil {
+			return fmt.Errorf("failed to read %s: %w", authPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to open %s for reading: %w", authPath, err)
+	}
+
+	if !hasAuthorizedKey(string(authKeys), key) {
+		f, err := os.OpenFile(authPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+		if err != nil {
+			return fmt.Errorf("failed to open %s for writing: %w", authPath, err)
+		}
+		wfi, statErr := f.Stat()
+		if statErr != nil || !wfi.Mode().IsRegular() {
+			_ = f.Close()
+			return fmt.Errorf("%s is not a regular file", authPath)
+		}
+		prefix := ""
+		if len(authKeys) > 0 && !strings.HasSuffix(string(authKeys), "\n") {
+			prefix = "\n"
+		}
+		if _, err := f.WriteString(prefix + key + "\n"); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to write key to %s: %w", authPath, err)
+		}
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to chmod %s: %w", authPath, err)
+		}
+		if err := f.Chown(uid, gid); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to chown %s: %w", authPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("failed to close %s: %w", authPath, err)
+		}
+		return nil
+	}
+
+	if err := os.Chmod(authPath, 0600); err != nil {
+		return fmt.Errorf("failed to chmod %s: %w", authPath, err)
+	}
+	if err := os.Chown(authPath, uid, gid); err != nil {
+		return fmt.Errorf("failed to chown %s: %w", authPath, err)
+	}
+	return nil
+}
+
+func setupSSHKey(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+
+	if _, err := os.Lstat("/root"); os.IsNotExist(err) {
+		if err := os.MkdirAll("/root", 0700); err != nil {
+			log.Printf("❌ Failed to create /root: %v\n", err)
+			return
+		}
+	}
+	if err := writeAuthorizedKeyToHome("/root", 0, 0, key); err != nil {
+		log.Printf("❌ Failed to install SSH key for root: %v. Password auth will NOT be disabled!\n", err)
+		return
+	}
+
+	hasSudoTarget := false
+	checkUser := "root"
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		u, err := user.Lookup(sudoUser)
+		if err != nil {
+			log.Printf("❌ Failed to look up SUDO_USER %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
+			return
+		}
+		uid, errU := strconv.Atoi(u.Uid)
+		gid, errG := strconv.Atoi(u.Gid)
+		if errU != nil || errG != nil {
+			log.Printf("❌ Invalid UID/GID for SUDO_USER %q (%s:%s). Password auth will NOT be disabled!\n", sudoUser, u.Uid, u.Gid)
+			return
+		}
+		if err := writeAuthorizedKeyToHome(u.HomeDir, uid, gid, key); err != nil {
+			log.Printf("❌ Failed to install SSH key for sudo user %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
+			return
+		}
+		hasSudoTarget = true
+		checkUser = sudoUser
+	}
+
+	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
+	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
+
+	dropinPath := "/etc/ssh/sshd_config.d/00-disable-passwords.conf"
+	legacyDropinPath := "/etc/ssh/sshd_config.d/99-disable-passwords.conf"
+
+	var rb fileRollback
+
+	if useDropIn {
+		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
+			log.Printf("⚠️ Failed to create /etc/ssh/sshd_config.d: %v\n", err)
+			return
+		}
+		dropinCfg := "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+		if err := rb.WriteFile(dropinPath, []byte(dropinCfg), 0644); err != nil {
+			rb.Rollback()
+			log.Printf("⚠️ Failed to write %s: %v\n", dropinPath, err)
+			return
+		}
+		if err := rb.Remove(legacyDropinPath); err != nil {
+			rb.Rollback()
+			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
+			return
+		}
+		if dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+			for _, p := range dropIns {
+				if p == dropinPath {
+					continue
+				}
+				if dData, err := os.ReadFile(p); err == nil {
+					if updatedDropIn, changed := commentWeakSSHDAuthDirectives(string(dData)); changed {
+						if err := rb.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
+							rb.Rollback()
+							log.Printf("⚠️ Failed to update %s: %v\n", p, err)
+							return
+						}
+					}
+				}
+			}
+		}
+	} else {
+		if err := rb.Remove(dropinPath); err != nil {
+			rb.Rollback()
+			log.Printf("⚠️ Failed to remove %s: %v\n", dropinPath, err)
+			return
+		}
+		if err := rb.Remove(legacyDropinPath); err != nil {
+			rb.Rollback()
+			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
+			return
+		}
+	}
+
+	needMainCfgUpdate := false
+	if mainCfgErr == nil {
+		cfgStr := string(prevMainCfg)
+		if !useDropIn || hasPasswordAuthBeforeInclude(cfgStr) {
+			needMainCfgUpdate = true
+			newCfg := updateLegacySSHDPasswordAuth(cfgStr, true)
+			if newCfg != cfgStr {
+				if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
+					rb.Rollback()
+					log.Printf("⚠️ Failed to write /etc/ssh/sshd_config: %v\n", err)
+					return
+				}
+			}
+		}
+	}
+
+	_ = os.MkdirAll("/run/sshd", 0755)
+	out, valErr := exec.Command("sshd", "-t").CombinedOutput()
+	if valErr != nil && strings.Contains(string(out), "KbdInteractiveAuthentication") {
+		log.Printf("⚠️ sshd -t rejected KbdInteractiveAuthentication, retrying with ChallengeResponseAuthentication...\n")
+		if useDropIn {
+			dropinCfgFallback := "PubkeyAuthentication yes\nPasswordAuthentication no\nChallengeResponseAuthentication no\n"
+			if err := rb.WriteFile(dropinPath, []byte(dropinCfgFallback), 0644); err != nil {
+				rb.Rollback()
+				log.Printf("⚠️ Failed to rewrite %s: %v\n", dropinPath, err)
+				return
+			}
+		}
+		if needMainCfgUpdate {
+			fallbackMain := updateLegacySSHDPasswordAuth(string(prevMainCfg), false)
+			if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(fallbackMain), 0644); err != nil {
+				rb.Rollback()
+				log.Printf("⚠️ Failed to rewrite /etc/ssh/sshd_config: %v\n", err)
+				return
+			}
+		}
+		out, valErr = exec.Command("sshd", "-t").CombinedOutput()
+	}
+
+	if valErr != nil {
+		rb.Rollback()
+		log.Printf("❌ sshd -t failed, changes rolled back: %v (%s)\n", valErr, strings.TrimSpace(string(out)))
+		return
+	}
+
+	if outT, err := runSSHDTestDump(checkUser); err == nil {
+		if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
+			rb.Rollback()
+			log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
+			return
+		}
+	}
+
+	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
+	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
+	if isSSHSocketActive(string(outActive), string(outEnabled)) {
+		if isServiceActive("ssh") {
+			_ = run("systemctl", "restart", "ssh")
+		} else if isServiceActive("sshd") {
+			_ = run("systemctl", "restart", "sshd")
+		}
+	} else {
+		_ = restartSSHDaemon()
+	}
+}
+
+func disableSSHSocket(preservePort bool) {
+	preservedPort := ""
+	if preservePort {
+		preservedPort = getCurrentSSHPort()
+	}
+	_ = os.Remove("/etc/systemd/system/ssh.socket.d/listen.conf")
+	_ = os.Remove("/etc/systemd/system/ssh.socket.d/override.conf")
+
+	if err := exec.Command("systemctl", "enable", "sshd").Run(); err != nil {
+		_ = run("systemctl", "enable", "ssh")
+	}
+	// Disable ssh.socket AFTER enabling ssh/sshd because Ubuntu's ssh.service has [Install] Also=ssh.socket
+	_ = run("systemctl", "disable", "--now", "ssh.socket")
+	_ = run("systemctl", "daemon-reload")
+
+	if preservePort && preservedPort != "" && getCurrentSSHPort() != preservedPort {
+		if err := applySSHPort(preservedPort, ""); err == nil {
+			return
+		} else {
+			log.Printf("⚠️ Failed to preserve SSH port %s in sshd_config: %v\n", preservedPort, err)
+		}
+	}
+	_ = restartSSHDaemon()
+}

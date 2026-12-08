@@ -1,0 +1,665 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func installBasicUtilities() {
+	_ = aptInstall(
+		"curl", "wget", "htop", "iftop", "iotop",
+		"net-tools", "dnsutils", "jq", "socat", "tar", "unzip", "ca-certificates",
+	)
+}
+
+func hasZram() bool {
+	if data, err := os.ReadFile("/proc/swaps"); err == nil {
+		return hasZramContent(string(data))
+	}
+	if out, err := exec.Command("swapon", "--show").Output(); err == nil {
+		return hasZramContent(string(out))
+	}
+	return false
+}
+
+func applySwappiness(val int) {
+	if err := os.MkdirAll("/etc/sysctl.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/sysctl.d: %v\n", err)
+		return
+	}
+	content := fmt.Sprintf("vm.swappiness=%d\n", val)
+	if err := os.WriteFile("/etc/sysctl.d/99-swap.conf", []byte(content), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-swap.conf: %v\n", err)
+	} else {
+		_ = run("sysctl", "-w", fmt.Sprintf("vm.swappiness=%d", val))
+	}
+}
+
+func ensureFstabSwap() {
+	fstab, err := os.ReadFile("/etc/fstab")
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("⚠️ Failed to read /etc/fstab: %v\n", err)
+		return
+	}
+	updated, changed := ensureFstabSwapContent(string(fstab))
+	if !changed {
+		return
+	}
+	f, err := os.OpenFile("/etc/fstab", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Printf("⚠️ Failed to open /etc/fstab for writing: %v\n", err)
+		return
+	}
+	if _, err := f.WriteString(updated[len(string(fstab)):]); err != nil {
+		log.Printf("⚠️ Failed to write to /etc/fstab: %v\n", err)
+	}
+	_ = f.Close()
+}
+
+func precreateSwapfile() error {
+	f, err := os.OpenFile("/swapfile", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove("/swapfile")
+		return err
+	}
+	if err := os.Chmod("/swapfile", 0600); err != nil {
+		_ = os.Remove("/swapfile")
+		return err
+	}
+	// Disable CoW on Btrfs before allocating extents (best-effort; ignored on ext4/xfs)
+	_ = exec.Command("chattr", "+C", "/swapfile").Run()
+	return nil
+}
+
+func activateNewSwapfile() (permDenied bool, err error) {
+	if err := os.Chmod("/swapfile", 0600); err != nil {
+		return false, fmt.Errorf("chmod 0600 failed: %w", err)
+	}
+	if out, err := exec.Command("mkswap", "/swapfile").CombinedOutput(); err != nil {
+		return false, fmt.Errorf("mkswap failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("swapon", "/swapfile").CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		denied := isSwapPermissionDenied(msg) || isSwapPermissionDenied(err.Error())
+		return denied, fmt.Errorf("swapon failed: %w (%s)", err, msg)
+	}
+	return false, nil
+}
+
+func setupSwap() {
+	if hasZram() {
+		return
+	}
+
+	out, _ := exec.Command("swapon", "--show").Output()
+	if strings.TrimSpace(string(out)) != "" {
+		applySwappiness(10)
+		return
+	}
+
+	if fi, err := os.Lstat("/swapfile"); err == nil {
+		if !fi.Mode().IsRegular() {
+			log.Printf("⚠️ /swapfile is not a regular file (%s), refusing to use or overwrite it\n", fi.Mode())
+			return
+		}
+		_ = os.Chmod("/swapfile", 0600)
+		swOut, err := exec.Command("swapon", "/swapfile").CombinedOutput()
+		if err == nil {
+			ensureFstabSwap()
+			applySwappiness(10)
+			return
+		}
+		msg := strings.TrimSpace(string(swOut))
+		if isSwapPermissionDenied(msg) || isSwapPermissionDenied(err.Error()) {
+			log.Printf("⚠️ Swap activation is not permitted in this environment (%s); skipping swap setup\n", msg)
+			return
+		}
+		log.Printf("⚠️ Existing /swapfile cannot be activated (%v: %s), recreating...\n", err, msg)
+		_ = os.Remove("/swapfile")
+	}
+
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/", &st); err == nil && st.Bsize > 0 {
+		freeBytes := uint64(st.Bavail) * uint64(st.Bsize)
+		const minFreeBytes = uint64(3584) << 20 // 3.5 GiB
+		if freeBytes < minFreeBytes {
+			log.Printf("⚠️ Insufficient free disk space on / (%d MB free, need >= 3584 MB); skipping 2 GB swapfile\n", freeBytes>>20)
+			return
+		}
+	}
+
+	if err := precreateSwapfile(); err != nil {
+		log.Printf("⚠️ Failed to pre-create /swapfile: %v\n", err)
+		return
+	}
+
+	created := false
+	if err := exec.Command("fallocate", "-l", "2G", "/swapfile").Run(); err == nil {
+		permDenied, actErr := activateNewSwapfile()
+		if actErr == nil {
+			created = true
+		} else {
+			_ = os.Remove("/swapfile")
+			if permDenied {
+				log.Printf("⚠️ Swap activation not permitted in this container/kernel (%v); skipping dd retry\n", actErr)
+				return
+			}
+			log.Printf("⚠️ Swap activation after fallocate failed (%v), retrying with dd...\n", actErr)
+		}
+	} else {
+		_ = os.Remove("/swapfile")
+	}
+
+	if !created {
+		if err := precreateSwapfile(); err != nil {
+			log.Printf("⚠️ Failed to pre-create /swapfile for dd: %v\n", err)
+			return
+		}
+		if err := run("dd", "if=/dev/zero", "of=/swapfile", "bs=1M", "count=2048", "status=none"); err != nil {
+			log.Printf("⚠️ dd failed to create /swapfile: %v\n", err)
+			_ = os.Remove("/swapfile")
+			return
+		}
+		if _, err := activateNewSwapfile(); err != nil {
+			log.Printf("⚠️ Failed to activate /swapfile: %v\n", err)
+			_ = os.Remove("/swapfile")
+			return
+		}
+	}
+
+	ensureFstabSwap()
+	applySwappiness(10)
+}
+
+func setUlimits() {
+	var rLimit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit); err == nil {
+		origMax := rLimit.Max
+		target := rLimit
+		if target.Cur < 65535 {
+			target.Cur = 65535
+		}
+		if target.Max < 524288 {
+			target.Max = 524288
+		}
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &target); err != nil {
+			fallbackCur := uint64(65535)
+			if origMax < fallbackCur {
+				fallbackCur = origMax
+			}
+			if rLimit.Cur < fallbackCur {
+				fallback := syscall.Rlimit{Cur: fallbackCur, Max: origMax}
+				if err2 := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &fallback); err2 != nil {
+					log.Printf("⚠️ Failed to set RLIMIT_NOFILE: %v\n", err2)
+				}
+			}
+		}
+	}
+
+	if err := os.MkdirAll("/etc/security/limits.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/security/limits.d: %v\n", err)
+	} else {
+		content := "* soft nofile 65535\n* hard nofile 524288\nroot soft nofile 65535\nroot hard nofile 524288\n"
+		if err := os.WriteFile("/etc/security/limits.d/99-custom.conf", []byte(content), 0644); err != nil {
+			log.Printf("⚠️ Failed to write /etc/security/limits.d/99-custom.conf: %v\n", err)
+		}
+	}
+
+	if err := os.MkdirAll("/etc/systemd/system.conf.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/systemd/system.conf.d: %v\n", err)
+	} else {
+		sysdContent := "[Manager]\nDefaultLimitNOFILE=65535:524288\n"
+		if err := os.WriteFile("/etc/systemd/system.conf.d/99-limits.conf", []byte(sysdContent), 0644); err != nil {
+			log.Printf("⚠️ Failed to write /etc/systemd/system.conf.d/99-limits.conf: %v\n", err)
+		}
+	}
+	_ = run("systemctl", "daemon-reload")
+}
+
+func tuneConntrack() {
+	conntrackPath := "/proc/sys/net/netfilter/nf_conntrack_max"
+	data, err := os.ReadFile(conntrackPath)
+	if err != nil {
+		return
+	}
+
+	curMax, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || curMax <= 0 {
+		return
+	}
+
+	memData, _ := os.ReadFile("/proc/meminfo")
+	targetMax := parseOptimalConntrackMax(string(memData), curMax)
+	hashsize := targetMax / 4
+
+	_ = os.MkdirAll("/etc/modules-load.d", 0755)
+	if err := os.WriteFile("/etc/modules-load.d/conntrack.conf", []byte("nf_conntrack\n"), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/modules-load.d/conntrack.conf: %v\n", err)
+	}
+
+	_ = os.MkdirAll("/etc/modprobe.d", 0755)
+	if err := os.WriteFile("/etc/modprobe.d/conntrack.conf", []byte(fmt.Sprintf("options nf_conntrack hashsize=%d\n", hashsize)), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/modprobe.d/conntrack.conf: %v\n", err)
+	}
+
+	_ = os.WriteFile("/sys/module/nf_conntrack/parameters/hashsize", []byte(strconv.Itoa(hashsize)+"\n"), 0644)
+
+	conntrackCfg := fmt.Sprintf(`# Stateful firewall conntrack optimizations
+-net.netfilter.nf_conntrack_max = %d
+-net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+-net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+-net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+`, targetMax)
+
+	_ = os.MkdirAll("/etc/sysctl.d", 0755)
+	if err := os.WriteFile("/etc/sysctl.d/99-conntrack.conf", []byte(conntrackCfg), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-conntrack.conf: %v\n", err)
+		return
+	}
+	_ = run("sysctl", "-p", "/etc/sysctl.d/99-conntrack.conf")
+}
+
+func deleteUFWSSHPort(oldPort string) {
+	if oldPort == "" || !isValidPort(oldPort) || isReservedSSHPort(oldPort) {
+		return
+	}
+	p, _ := strconv.Atoi(oldPort)
+	norm := strconv.Itoa(p)
+	_ = exec.Command("ufw", "delete", "allow", norm+"/tcp").Run()
+	if norm == "22" {
+		_ = exec.Command("ufw", "delete", "allow", "22").Run()
+		_ = exec.Command("ufw", "delete", "allow", "OpenSSH").Run()
+	}
+}
+
+func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
+	if err := aptInstall("ufw"); err != nil {
+		log.Printf("⚠️ Failed to install ufw: %v\n", err)
+		return
+	}
+	if err := run("ufw", "default", "deny", "incoming"); err != nil {
+		log.Printf("⚠️ Failed to set ufw default deny incoming: %v\n", err)
+		return
+	}
+	if err := run("ufw", "default", "allow", "outgoing"); err != nil {
+		log.Printf("⚠️ Failed to set ufw default allow outgoing: %v\n", err)
+		return
+	}
+
+	if err := run("ufw", "prepend", "allow", sshPort+"/tcp", "comment", "SSH"); err != nil {
+		if err := run("ufw", "allow", sshPort+"/tcp", "comment", "SSH"); err != nil {
+			log.Printf("❌ Failed to allow SSH port %s in UFW: %v. Aborting UFW activation to prevent lockout!\n", sshPort, err)
+			return
+		}
+	}
+	if prevSSHPort != "" && prevSSHPort != sshPort {
+		deleteUFWSSHPort(prevSSHPort)
+	}
+
+	if allow3xUI || allowTelemt {
+		_ = run("ufw", "allow", "443", "comment", "VPN")
+	}
+	if allow3xUI {
+		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
+		_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
+	}
+	if allowTelemt {
+		_ = run("ufw", "allow", "8443/tcp", "comment", "telemt")
+	}
+	_ = run("ufw", "deny", "9000", "comment", "nginx")
+	_ = run("ufw", "deny", "40000", "comment", "warp")
+	if err := run("ufw", "--force", "enable"); err != nil {
+		log.Printf("⚠️ Failed to enable UFW: %v\n", err)
+	}
+}
+
+func downloadScriptToTemp(rawURL string) (string, error) {
+	client := newHTTPClient(30 * time.Second)
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("download failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected HTTP status %d for %s", resp.StatusCode, rawURL)
+	}
+	const maxScriptBytes = 5 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxScriptBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("failed reading script body: %w", err)
+	}
+	if int64(len(data)) > maxScriptBytes {
+		return "", fmt.Errorf("downloaded script from %s exceeds %d bytes limit", rawURL, maxScriptBytes)
+	}
+	if !isValidScriptContent(data) {
+		return "", fmt.Errorf("downloaded content from %s is empty or not a valid shell script", rawURL)
+	}
+
+	tmpFile, err := os.CreateTemp("", "fast-vps-script-*.sh")
+	if err != nil {
+		return "", fmt.Errorf("failed creating temp script: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0700); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("failed setting permissions on temp script: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("failed writing temp script: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("failed closing temp script: %w", err)
+	}
+	return tmpPath, nil
+}
+
+func installTelemt() error {
+	tmpPath, err := downloadScriptToTemp("https://raw.githubusercontent.com/telemt/telemt/main/install.sh")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+	return run("sh", tmpPath, "--port", "8443")
+}
+
+func setupWarpWatchdog() {
+	_, errCLI := exec.LookPath("warp-cli")
+	_, errSvc := exec.LookPath("warp-svc")
+	if errCLI != nil && errSvc != nil && !fileExists("/usr/bin/warp-svc") {
+		fmt.Println("⚠️ " + T.WarpNotInstalled)
+		return
+	}
+
+	if exec.Command("systemctl", "cat", "cron.service").Run() != nil && exec.Command("systemctl", "cat", "crond.service").Run() != nil {
+		ensureAptUpdated()
+		if err := aptInstall("cron"); err != nil {
+			log.Printf("⚠️ Failed to install cron for WARP Watchdog: %v\n", err)
+		}
+	}
+	if err := exec.Command("systemctl", "enable", "--now", "cron").Run(); err != nil {
+		_ = exec.Command("systemctl", "enable", "--now", "crond").Run()
+	}
+
+	script := `#!/bin/bash
+set -u
+
+LOG_FILE="/var/log/warp-watchdog.log"
+WARP_PORT="40000"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+# Проверяем, слушает ли warp-svc порт 40000
+if ss -lntp | grep -qE ":${WARP_PORT}[[:space:]].*warp-svc"; then
+    # Порт слушается, WARP в порядке
+    exit 0
+else
+    log "⚠️  Порт $WARP_PORT не слушается или процесс warp-svc не отвечает. Перезапускаем WARP..."
+
+    # Перезапускаем сервис WARP
+    systemctl restart warp-svc
+
+    # Небольшая пауза, чтобы сервис успел запуститься
+    sleep 10
+
+    # Повторная проверка
+    if ss -lntp | grep -qE ":${WARP_PORT}[[:space:]].*warp-svc"; then
+        log "✅ После перезапуска WARP порт $WARP_PORT снова в порядке."
+    else
+        log "❌ Критическая ошибка: WARP не смог запуститься или порт $WARP_PORT не открылся."
+    fi
+fi
+`
+	if err := os.MkdirAll("/usr/local/bin", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /usr/local/bin: %v\n", err)
+		return
+	}
+	if err := os.WriteFile("/usr/local/bin/warp-watchdog.sh", []byte(script), 0755); err != nil {
+		log.Printf("⚠️ Failed to write /usr/local/bin/warp-watchdog.sh: %v\n", err)
+		return
+	}
+	if err := os.Chmod("/usr/local/bin/warp-watchdog.sh", 0755); err != nil {
+		log.Printf("⚠️ Failed to chmod /usr/local/bin/warp-watchdog.sh: %v\n", err)
+		return
+	}
+
+	if err := os.MkdirAll("/etc/cron.d", 0755); err == nil {
+		cronJob := "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n* * * * * root flock -n /run/warp-watchdog.lock /usr/local/bin/warp-watchdog.sh >/dev/null 2>&1\n"
+		if err := os.WriteFile("/etc/cron.d/warp-watchdog", []byte(cronJob), 0644); err != nil {
+			log.Printf("⚠️ Failed to write /etc/cron.d/warp-watchdog: %v\n", err)
+		}
+	}
+
+	if err := os.MkdirAll("/etc/logrotate.d", 0755); err == nil {
+		logrotateCfg := "/var/log/warp-watchdog.log {\n    weekly\n    rotate 4\n    compress\n    missingok\n    notifempty\n}\n"
+		if err := os.WriteFile("/etc/logrotate.d/warp-watchdog", []byte(logrotateCfg), 0644); err != nil {
+			log.Printf("⚠️ Failed to write /etc/logrotate.d/warp-watchdog: %v\n", err)
+		}
+	}
+}
+
+func install3xUIOfficial() error {
+	tmpPath, err := downloadScriptToTemp("https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	cmd := exec.Command("bash", tmpPath)
+	cmd.Stdin = strings.NewReader("n\n")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func finalConfig(user, pass, path string) error {
+	if !waitForFile("/usr/local/x-ui/x-ui", 30*time.Second) {
+		return fmt.Errorf("/usr/local/x-ui/x-ui not found after installation")
+	}
+	time.Sleep(2 * time.Second)
+
+	fullPath := "/" + path + "/"
+	if err := exec.Command("/usr/local/x-ui/x-ui", "setting", "-username", user, "-password", pass, "-port", "3", "-webBasePath", fullPath).Run(); err != nil {
+		return fmt.Errorf("x-ui setting command failed: %w", err)
+	}
+
+	// Credentials are now saved in x-ui.db; non-fatal errors below must not hide the banner credentials.
+	if !fileExists("/usr/bin/x-ui") {
+		if fileExists("/usr/local/x-ui/x-ui.sh") {
+			_ = os.Remove("/usr/bin/x-ui")
+			if err := os.Symlink("/usr/local/x-ui/x-ui.sh", "/usr/bin/x-ui"); err != nil {
+				log.Printf("⚠️ Failed to create /usr/bin/x-ui symlink: %v\n", err)
+			}
+		} else {
+			log.Println("⚠️ /usr/local/x-ui/x-ui.sh not found; 'x-ui' CLI shortcut may be unavailable")
+		}
+	}
+
+	if err := run("systemctl", "restart", "x-ui"); err != nil {
+		log.Printf("⚠️ Failed to restart x-ui (credentials already saved to DB): %v\n", err)
+	}
+	return nil
+}
+
+func getOptimalTCPBufferMax() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 8388608
+	}
+	return parseOptimalTCPBuffer(string(data))
+}
+
+func configureJournald() {
+	if err := os.MkdirAll("/etc/systemd/journald.conf.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/systemd/journald.conf.d: %v\n", err)
+		return
+	}
+	cfg := "[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=7day\n"
+	if err := os.WriteFile("/etc/systemd/journald.conf.d/99-fast-vps.conf", []byte(cfg), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/systemd/journald.conf.d/99-fast-vps.conf: %v\n", err)
+		return
+	}
+	_ = run("systemctl", "restart", "systemd-journald")
+}
+
+func enableBBR() {
+	if err := run("modprobe", "tcp_bbr"); err != nil {
+		log.Printf("⚠️ modprobe tcp_bbr failed (kernel may lack tcp_bbr or run inside container): %v\n", err)
+	}
+	_ = os.MkdirAll("/etc/modules-load.d", 0755)
+	if err := os.WriteFile("/etc/modules-load.d/bbr.conf", []byte("tcp_bbr\n"), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/modules-load.d/bbr.conf: %v\n", err)
+	}
+
+	maxBuf := getOptimalTCPBufferMax()
+
+	sysctlSettings := fmt.Sprintf(`# Network BBR, BDP, UDP & TFO Optimizations
+-net.core.default_qdisc = fq
+-net.ipv4.tcp_congestion_control = bbr
+-net.ipv4.tcp_fastopen = 3
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.rmem_max = %d
+net.core.wmem_max = %d
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_rmem = 4096 87380 %d
+net.ipv4.tcp_wmem = 4096 65536 %d
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+
+# Socket reuse and connection queues
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 30
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+
+# Keepalive for idle tunnels and long sessions
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_keepalive_intvl = 60
+net.ipv4.tcp_keepalive_probes = 3
+`, maxBuf, maxBuf, maxBuf, maxBuf)
+
+	if err := os.MkdirAll("/etc/sysctl.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/sysctl.d: %v\n", err)
+		return
+	}
+	if err := os.WriteFile("/etc/sysctl.d/99-bbr.conf", []byte(sysctlSettings), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-bbr.conf: %v\n", err)
+		return
+	}
+	if err := run("sysctl", "-p", "/etc/sysctl.d/99-bbr.conf"); err != nil {
+		log.Printf("⚠️ sysctl -p /etc/sysctl.d/99-bbr.conf failed; BBR may not be supported on this kernel: %v\n", err)
+	}
+	if avail, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control"); err == nil {
+		if !strings.Contains(string(avail), "bbr") {
+			log.Printf("⚠️ Kernel does not list 'bbr' in tcp_available_congestion_control (%s)\n", strings.TrimSpace(string(avail)))
+		}
+	}
+}
+
+func installFail2Ban(sshPort string) {
+	if err := aptInstall("fail2ban", "python3-systemd"); err != nil {
+		log.Printf("⚠️ Failed to install fail2ban: %v\n", err)
+		return
+	}
+	if err := os.MkdirAll("/etc/fail2ban/jail.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/fail2ban/jail.d: %v\n", err)
+		return
+	}
+	jailConfig := fmt.Sprintf("[sshd]\nenabled = true\nbackend = systemd\nport = %s\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n", sshPort)
+	if err := os.WriteFile("/etc/fail2ban/jail.d/sshd.local", []byte(jailConfig), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/fail2ban/jail.d/sshd.local: %v\n", err)
+		return
+	}
+	if err := enableAndRestartService("fail2ban"); err != nil {
+		log.Printf("⚠️ Failed to enable/restart fail2ban: %v\n", err)
+	}
+}
+
+func syncFail2BanSSHPort(sshPort string) {
+	jailPath := "/etc/fail2ban/jail.d/sshd.local"
+	data, err := os.ReadFile(jailPath)
+	if err != nil {
+		return
+	}
+	updated, changed := updateFail2BanSSHPort(string(data), sshPort)
+	if !changed {
+		return
+	}
+	if err := os.WriteFile(jailPath, []byte(updated), 0644); err != nil {
+		log.Printf("⚠️ Failed to update SSH port in %s: %v\n", jailPath, err)
+		return
+	}
+	if isServiceActive("fail2ban") {
+		_ = run("systemctl", "restart", "fail2ban")
+	}
+}
+
+func setupDNS() {
+	if err := exec.Command("systemctl", "cat", "systemd-resolved.service").Run(); err != nil {
+		if err := aptInstall("systemd-resolved"); err != nil {
+			log.Printf("⚠️ Failed to install systemd-resolved: %v\n", err)
+			return
+		}
+	}
+	config := "[Resolve]\nDNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844\nFallbackDNS=1.0.0.1 8.8.4.4\nDNSStubListener=yes\n"
+	if err := os.MkdirAll("/etc/systemd/resolved.conf.d", 0755); err != nil {
+		log.Printf("⚠️ Failed to create /etc/systemd/resolved.conf.d: %v\n", err)
+		return
+	}
+	if err := os.WriteFile("/etc/systemd/resolved.conf.d/dns.conf", []byte(config), 0644); err != nil {
+		log.Printf("⚠️ Failed to write /etc/systemd/resolved.conf.d/dns.conf: %v\n", err)
+		return
+	}
+	if err := enableAndRestartService("systemd-resolved"); err != nil {
+		log.Printf("⚠️ Failed to enable/restart systemd-resolved: %v\n", err)
+		return
+	}
+
+	targetResolv := "/run/systemd/resolve/stub-resolv.conf"
+	if !waitForFile(targetResolv, 3*time.Second) {
+		if fileExists("/run/systemd/resolve/resolv.conf") {
+			targetResolv = "/run/systemd/resolve/resolv.conf"
+		} else {
+			log.Println("⚠️ systemd-resolved stub-resolv.conf not found, leaving /etc/resolv.conf unchanged")
+			return
+		}
+	}
+	if linkDest, err := os.Readlink("/etc/resolv.conf"); err == nil && linkDest == targetResolv {
+		return
+	}
+	if fi, err := os.Lstat("/etc/resolv.conf"); err == nil && fi.Mode().IsRegular() {
+		_ = exec.Command("chattr", "-i", "/etc/resolv.conf").Run()
+	}
+
+	tmpLink := "/etc/resolv.conf.fast-vps-tmp"
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(targetResolv, tmpLink); err != nil {
+		log.Printf("⚠️ Failed to create temp symlink for /etc/resolv.conf: %v\n", err)
+		return
+	}
+	if err := os.Rename(tmpLink, "/etc/resolv.conf"); err != nil {
+		_ = os.Remove(tmpLink)
+		log.Printf("⚠️ Failed to update /etc/resolv.conf symlink: %v\n", err)
+	}
+}

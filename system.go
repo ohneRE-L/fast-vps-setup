@@ -258,10 +258,10 @@ func tuneConntrack() {
 	_ = os.WriteFile("/sys/module/nf_conntrack/parameters/hashsize", []byte(strconv.Itoa(hashsize)+"\n"), 0644)
 
 	conntrackCfg := fmt.Sprintf(`# Stateful firewall conntrack optimizations
--net.netfilter.nf_conntrack_max = %d
--net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
--net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
--net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+net.netfilter.nf_conntrack_max = %d
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 `, targetMax)
 
 	_ = os.MkdirAll("/etc/sysctl.d", 0755)
@@ -532,9 +532,9 @@ func enableBBR() {
 	maxBuf := getOptimalTCPBufferMax()
 
 	sysctlSettings := fmt.Sprintf(`# Network BBR, BDP, UDP & TFO Optimizations
--net.core.default_qdisc = fq
--net.ipv4.tcp_congestion_control = bbr
--net.ipv4.tcp_fastopen = 3
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_fastopen = 3
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
 net.core.rmem_max = %d

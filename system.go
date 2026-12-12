@@ -115,6 +115,10 @@ func setupSwap() {
 			log.Printf("⚠️ /swapfile is not a regular file (%s), refusing to use or overwrite it\n", fi.Mode())
 			return
 		}
+		if out, labelErr := exec.Command("blkid", "-p", "-o", "value", "-s", "TYPE", "/swapfile").Output(); labelErr != nil || strings.TrimSpace(string(out)) != "swap" {
+			log.Printf("⚠️ Existing /swapfile is not confirmed as swap, refusing to modify or remove it\n")
+			return
+		}
 		_ = os.Chmod("/swapfile", 0600)
 		swOut, err := exec.Command("swapon", "/swapfile").CombinedOutput()
 		if err == nil {

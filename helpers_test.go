@@ -513,12 +513,44 @@ func TestIsReservedSSHPort(t *testing.T) {
 }
 
 func TestUFWHasAllowPortTCP(t *testing.T) {
-	status := "Status: active\n\nTo                         Action      From\n--                         ------      ----\n2222/tcp                   ALLOW       Anywhere\n6379/tcp                   DENY        Anywhere\n443                        ALLOW       Anywhere\n"
+	status := strings.Join([]string{
+		"Status: active",
+		"",
+		"To                         Action      From",
+		"--                         ------      ----",
+		"2222/tcp                   ALLOW       Anywhere",
+		"2223/tcp                   ALLOW IN    Anywhere",
+		"2224/tcp                   ALLOW OUT   Anywhere",
+		"2225/tcp (v6)              ALLOW       Anywhere (v6)",
+		"2226/tcp (v6)              ALLOW OUT   Anywhere (v6)",
+		"2227/tcp                   ALLOW       203.0.113.5",
+		"2228/tcp                   ALLOW IN    203.0.113.5",
+		"6379/tcp                   DENY        Anywhere",
+		"443                        ALLOW       Anywhere",
+	}, "\n") + "\n"
 	if !ufwHasAllowPortTCP(status, "2222") {
 		t.Fatal("expected 2222/tcp ALLOW to be detected")
 	}
 	if !ufwHasAllowPortTCP(status, "02222") {
 		t.Fatal("expected normalized 02222/tcp ALLOW to be detected")
+	}
+	if !ufwHasAllowPortTCP(status, "2223") {
+		t.Fatal("expected 2223/tcp ALLOW IN to be detected")
+	}
+	if ufwHasAllowPortTCP(status, "2224") {
+		t.Fatal("expected 2224/tcp ALLOW OUT not to match incoming allow")
+	}
+	if !ufwHasAllowPortTCP(status, "2225") {
+		t.Fatal("expected 2225/tcp (v6) ALLOW to be detected")
+	}
+	if ufwHasAllowPortTCP(status, "2226") {
+		t.Fatal("expected 2226/tcp (v6) ALLOW OUT not to match incoming allow")
+	}
+	if ufwHasAllowPortTCP(status, "2227") {
+		t.Fatal("expected source-restricted 2227/tcp ALLOW 203.0.113.5 not to match Anywhere allow")
+	}
+	if ufwHasAllowPortTCP(status, "2228") {
+		t.Fatal("expected source-restricted 2228/tcp ALLOW IN 203.0.113.5 not to match Anywhere allow")
 	}
 	if ufwHasAllowPortTCP(status, "6379") {
 		t.Fatal("expected 6379/tcp DENY not to match ALLOW")
@@ -766,6 +798,51 @@ func TestOptimalTCPBufferMax(t *testing.T) {
 			result := parseOptimalTCPBuffer(tt.meminfo)
 			if result != tt.expected {
 				t.Fatalf("expected buffer=%d, got %d", tt.expected, result)
+			}
+		})
+	}
+}
+
+func TestOptimalNofileHardLimit(t *testing.T) {
+	tests := []struct {
+		name   string
+		curMax uint64
+		nrOpen uint64
+		want   uint64
+	}{
+		{"low default raised to 524288", 4096, 1048576, 524288},
+		{"exact 524288 preserved", 524288, 1048576, 524288},
+		{"ubuntu 24.04 1048576 preserved", 1048576, 1048576, 1048576},
+		{"high-tuned 2097152 preserved", 2097152, 2097152, 2097152},
+		{"high-tuned 2097152 preserved when nr_open unavailable", 2097152, 0, 2097152},
+		{"clamped to container nr_open ceiling 65536", 4096, 65536, 65536},
+		{"infinity capped to nr_open", ^uint64(0), 2097152, 2097152},
+		{"infinity capped safely at 1048576 when nr_open unavailable", ^uint64(0), 0, 1048576},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseOptimalNofileHardLimit(tt.curMax, tt.nrOpen); got != tt.want {
+				t.Fatalf("parseOptimalNofileHardLimit(%d, %d) = %d, want %d", tt.curMax, tt.nrOpen, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestOptimalConntrackHashsize(t *testing.T) {
+	tests := []struct {
+		name       string
+		targetMax  int
+		curBuckets int
+		want       int
+	}{
+		{"raises hashsize to targetMax/4", 262144, 16384, 65536},
+		{"preserves higher existing buckets", 131072, 65536, 65536},
+		{"missing buckets file uses targetMax/4", 65536, 0, 16384},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseOptimalConntrackHashsize(tt.targetMax, tt.curBuckets); got != tt.want {
+				t.Fatalf("parseOptimalConntrackHashsize(%d, %d) = %d, want %d", tt.targetMax, tt.curBuckets, got, tt.want)
 			}
 		})
 	}

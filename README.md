@@ -28,7 +28,7 @@ At startup, an interactive **12-component menu** lets you pick only what you nee
 12. **Swap 2 GB (optional):** Creates a `2 GB` `/swapfile` (`0600`), persists it in `/etc/fstab`, and tunes `vm.swappiness=10` (automatically skipped if `zram` is active so zram settings are preserved).
 
 **Automatic System Optimizations & Safeguards:**
-* **File Descriptor Limits (`ulimit`):** Raises `nofile` limits to `65535` (soft) / `524288` (hard) across the running process, PAM (`/etc/security/limits.d/99-custom.conf`), and systemd (`DefaultLimitNOFILE=65535:524288`) when BBR, 3x-ui, or telemt is selected.
+* **File Descriptor Limits (`ulimit`):** Raises `nofile` limits to `65535` (soft) / `524288+` (hard, never downgrading higher OS defaults such as `1048576`) for the process, PAM (`/etc/security/limits.d/99-custom.conf`), and dedicated systemd drop-ins for `x-ui`/`telemt`, while keeping systemd's global default soft limit safe (`1024`) when BBR, 3x-ui, or telemt is selected.
 * **Conntrack & Journald Tuning:** Dynamically scales `nf_conntrack_max` (`65536–262144+` by RAM), `hashsize`, and 30s TCP conntrack wait timeouts when `nf_conntrack` is active, and caps systemd journal disk usage at `SystemMaxUse=200M` / `MaxRetentionSec=7day`.
 * **Essential Utilities:** Installs `curl`, `wget`, `htop`, `iftop`, `iotop`, `net-tools`, `dnsutils`, `jq`, `socat`, `tar`, `unzip`, and `ca-certificates` during system updates or network/proxy setup.
 
@@ -91,7 +91,7 @@ Upon completion, the tool prints a summary with your active **SSH Port** and (if
 12. **Настройка Swap 2 GB (опционально):** Создаёт файл подкачки `/swapfile` на `2 ГБ` (`0600`), прописывает его в `/etc/fstab` и задаёт `vm.swappiness=10` (автоматически пропускается при активном `zram`, чтобы не нарушать его работу).
 
 **Автоматические системные оптимизации и защита:**
-* **Лимиты файловых дескрипторов (`ulimit`):** Повышает `nofile` до `65535` (soft) / `524288` (hard) для текущего процесса, PAM-сессий (`/etc/security/limits.d/99-custom.conf`) и служб systemd (`DefaultLimitNOFILE=65535:524288`) при выборе BBR, 3x-ui или telemt.
+* **Лимиты файловых дескрипторов (`ulimit`):** Повышает `nofile` до `65535` (soft) / `524288+` (hard, не снижая более высокие дефолты ОС вроде `1048576`) для текущего процесса, PAM-сессий (`/etc/security/limits.d/99-custom.conf`) и отдельных systemd drop-in'ов для `x-ui`/`telemt`, сохраняя безопасный глобальный soft-лимит `1024` в systemd при выборе BBR, 3x-ui или telemt.
 * **Оптимизация Conntrack и Journald:** Масштабирует `nf_conntrack_max` (`65536–262144+` по объёму RAM), `hashsize` и 30-секундные TCP wait-таймауты при активном модуле `nf_conntrack`, а также ограничивает размер журналов systemd (`SystemMaxUse=200M`, `MaxRetentionSec=7day`).
 * **Базовый набор утилит:** Автоматически устанавливает `curl`, `wget`, `htop`, `iftop`, `iotop`, `net-tools`, `dnsutils`, `jq`, `socat`, `tar`, `unzip` и `ca-certificates` при обновлении системы или установке сетевых компонентов.
 

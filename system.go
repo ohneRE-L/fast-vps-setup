@@ -16,10 +16,13 @@ import (
 )
 
 func installBasicUtilities() {
-	_ = aptInstall(
-		"curl", "wget", "htop", "iftop", "iotop",
-		"net-tools", "dnsutils", "jq", "socat", "tar", "unzip", "ca-certificates",
-	)
+	_ = aptInstall("curl", "wget", "jq", "socat", "tar", "unzip", "ca-certificates")
+	optional := []string{"htop", "iftop", "iotop", "net-tools", "dnsutils"}
+	if err := aptInstall(optional...); err != nil {
+		for _, pkg := range optional {
+			_ = aptInstall(pkg)
+		}
+	}
 }
 
 func hasZram() bool {
@@ -188,19 +191,32 @@ func setupSwap() {
 	applySwappiness(10)
 }
 
-func setUlimits() {
+func setUlimits(for3xUI, forTelemt bool) {
+	var nrOpen uint64
+	if nrData, err := os.ReadFile("/proc/sys/fs/nr_open"); err == nil {
+		if parsed, pErr := strconv.ParseUint(strings.TrimSpace(string(nrData)), 10, 64); pErr == nil && parsed > 0 {
+			nrOpen = parsed
+		}
+	}
+
 	var rLimit syscall.Rlimit
+	hardLimit := parseOptimalNofileHardLimit(0, nrOpen)
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit); err == nil {
 		origMax := rLimit.Max
-		target := rLimit
-		if target.Cur < 65535 {
-			target.Cur = 65535
+		hardLimit = parseOptimalNofileHardLimit(origMax, nrOpen)
+		softTarget := uint64(65535)
+		if hardLimit < softTarget {
+			softTarget = hardLimit
 		}
-		if target.Max < 524288 {
-			target.Max = 524288
+		target := rLimit
+		if target.Cur < softTarget {
+			target.Cur = softTarget
+		}
+		if target.Max < hardLimit {
+			target.Max = hardLimit
 		}
 		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &target); err != nil {
-			fallbackCur := uint64(65535)
+			fallbackCur := softTarget
 			if origMax < fallbackCur {
 				fallbackCur = origMax
 			}
@@ -213,10 +229,19 @@ func setUlimits() {
 		}
 	}
 
+	softLimit := uint64(65535)
+	if hardLimit < softLimit {
+		softLimit = hardLimit
+	}
+	sysdSoft := uint64(1024)
+	if hardLimit < sysdSoft {
+		sysdSoft = hardLimit
+	}
+
 	if err := os.MkdirAll("/etc/security/limits.d", 0755); err != nil {
 		log.Printf("⚠️ Failed to create /etc/security/limits.d: %v\n", err)
 	} else {
-		content := "* soft nofile 65535\n* hard nofile 524288\nroot soft nofile 65535\nroot hard nofile 524288\n"
+		content := fmt.Sprintf("* soft nofile %d\n* hard nofile %d\nroot soft nofile %d\nroot hard nofile %d\n", softLimit, hardLimit, softLimit, hardLimit)
 		if err := os.WriteFile("/etc/security/limits.d/99-custom.conf", []byte(content), 0644); err != nil {
 			log.Printf("⚠️ Failed to write /etc/security/limits.d/99-custom.conf: %v\n", err)
 		}
@@ -225,10 +250,29 @@ func setUlimits() {
 	if err := os.MkdirAll("/etc/systemd/system.conf.d", 0755); err != nil {
 		log.Printf("⚠️ Failed to create /etc/systemd/system.conf.d: %v\n", err)
 	} else {
-		sysdContent := "[Manager]\nDefaultLimitNOFILE=65535:524288\n"
+		// Keep default soft limit at 1024 for legacy select() daemons while never downgrading the hard limit.
+		sysdContent := fmt.Sprintf("[Manager]\nDefaultLimitNOFILE=%d:%d\n", sysdSoft, hardLimit)
 		if err := os.WriteFile("/etc/systemd/system.conf.d/99-limits.conf", []byte(sysdContent), 0644); err != nil {
 			log.Printf("⚠️ Failed to write /etc/systemd/system.conf.d/99-limits.conf: %v\n", err)
 		}
+	}
+
+	writeServiceLimit := func(unit string) {
+		dir := "/etc/systemd/system/" + unit + ".d"
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			log.Printf("⚠️ Failed to create %s: %v\n", dir, err)
+			return
+		}
+		cfg := fmt.Sprintf("[Service]\nLimitNOFILE=%d:%d\n", softLimit, hardLimit)
+		if err := os.WriteFile(dir+"/99-limits.conf", []byte(cfg), 0644); err != nil {
+			log.Printf("⚠️ Failed to write %s/99-limits.conf: %v\n", dir, err)
+		}
+	}
+	if for3xUI {
+		writeServiceLimit("x-ui.service")
+	}
+	if forTelemt {
+		writeServiceLimit("telemt.service")
 	}
 	_ = run("systemctl", "daemon-reload")
 }
@@ -247,7 +291,13 @@ func tuneConntrack() {
 
 	memData, _ := os.ReadFile("/proc/meminfo")
 	targetMax := parseOptimalConntrackMax(string(memData), curMax)
-	hashsize := targetMax / 4
+	curBuckets := 0
+	if bData, bErr := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_buckets"); bErr == nil {
+		if b, parseErr := strconv.Atoi(strings.TrimSpace(string(bData))); parseErr == nil && b > 0 {
+			curBuckets = b
+		}
+	}
+	hashsize := parseOptimalConntrackHashsize(targetMax, curBuckets)
 
 	_ = os.MkdirAll("/etc/modules-load.d", 0755)
 	if err := os.WriteFile("/etc/modules-load.d/conntrack.conf", []byte("nf_conntrack\n"), 0644); err != nil {
@@ -481,8 +531,12 @@ func finalConfig(user, pass, path string) error {
 	time.Sleep(2 * time.Second)
 
 	fullPath := "/" + path + "/"
-	if err := exec.Command("/usr/local/x-ui/x-ui", "setting", "-username", user, "-password", pass, "-port", "3", "-webBasePath", fullPath).Run(); err != nil {
-		return fmt.Errorf("x-ui setting command failed: %w", err)
+	if out, err := exec.Command("/usr/local/x-ui/x-ui", "setting", "-username", user, "-password", pass, "-port", "3", "-webBasePath", fullPath).CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if pass != "" {
+			msg = strings.ReplaceAll(msg, pass, "[REDACTED]")
+		}
+		return fmt.Errorf("x-ui setting command failed: %w (%s)", err, msg)
 	}
 
 	// Credentials are now saved in x-ui.db; non-fatal errors below must not hide the banner credentials.

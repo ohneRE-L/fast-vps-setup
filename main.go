@@ -249,17 +249,14 @@ func main() {
 
 	if enableBBRChoice || install3xUI || installTelemtChoice {
 		fmt.Println("\n" + T.Ulimits)
-		setUlimits()
+		for3xUI := install3xUI || fileExists("/usr/local/x-ui/x-ui")
+		forTelemt := installTelemtChoice || fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
+		setUlimits(for3xUI, forTelemt)
 	}
 
 	if enableBBRChoice {
 		fmt.Println("\n" + T.InstallingBBR)
 		enableBBR()
-	}
-
-	if disableSSHSocketChoice {
-		fmt.Println("\n" + T.DisablingSocket)
-		disableSSHSocket(!changeSSHPortChoice)
 	}
 
 	portChanged := false
@@ -271,6 +268,12 @@ func main() {
 		} else {
 			portChanged = sshPort != initialSSHPort
 		}
+	}
+
+	if disableSSHSocketChoice {
+		fmt.Println("\n" + T.DisablingSocket)
+		disableSSHSocket()
+		sshPort = getCurrentSSHPort()
 	}
 
 	if setupSSHKeyChoice {

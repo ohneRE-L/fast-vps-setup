@@ -495,9 +495,24 @@ func ufwHasAllowPortTCP(ufwStatus, port string) bool {
 	target := strconv.Itoa(p) + "/tcp"
 	for _, line := range strings.Split(ufwStatus, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == target && strings.EqualFold(fields[1], "ALLOW") {
-			return true
+		if len(fields) < 2 || fields[0] != target {
+			continue
 		}
+		actionIdx := 1
+		if fields[actionIdx] == "(v6)" {
+			actionIdx++
+		}
+		if actionIdx >= len(fields) || !strings.EqualFold(fields[actionIdx], "ALLOW") {
+			continue
+		}
+		fromIdx := actionIdx + 1
+		if fromIdx < len(fields) && strings.EqualFold(fields[fromIdx], "IN") {
+			fromIdx++
+		}
+		if fromIdx >= len(fields) || !strings.EqualFold(fields[fromIdx], "Anywhere") {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -702,6 +717,36 @@ func parseOptimalTCPBuffer(meminfoContent string) int {
 	default:
 		return 67108864
 	}
+}
+
+func parseOptimalNofileHardLimit(curMax, nrOpen uint64) uint64 {
+	const (
+		minHard            = uint64(524288)
+		defaultInfinityCap = uint64(1048576)
+	)
+	if curMax == ^uint64(0) {
+		if nrOpen > 0 {
+			curMax = nrOpen
+		} else {
+			curMax = defaultInfinityCap
+		}
+	}
+	target := curMax
+	if target < minHard {
+		target = minHard
+	}
+	if nrOpen > 0 && target > nrOpen {
+		target = nrOpen
+	}
+	return target
+}
+
+func parseOptimalConntrackHashsize(targetMax, curBuckets int) int {
+	hashsize := targetMax / 4
+	if curBuckets > hashsize {
+		return curBuckets
+	}
+	return hashsize
 }
 
 func parseOptimalConntrackMax(meminfoContent string, curMax int) int {

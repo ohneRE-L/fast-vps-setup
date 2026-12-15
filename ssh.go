@@ -158,9 +158,12 @@ func applySSHPort(port, prevPort string) error {
 		rb.Rollback()
 		return fmt.Errorf("sshd -t failed, changes rolled back: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if outT, err := runSSHDTestDump("root"); err == nil {
+	if outT, err := runSSHDTestDump("root"); err != nil {
+		rb.Rollback()
+		return fmt.Errorf("sshd -T verification failed, changes rolled back: %w", err)
+	} else {
 		ports := parseAllSSHPortsFromConfig(string(outT))
-		if len(ports) > 0 && (len(ports) != 1 || ports[0] != port) {
+		if len(ports) != 1 || ports[0] != port {
 			rb.Rollback()
 			return fmt.Errorf("sshd -T effective ports %v do not match %s, changes rolled back", ports, port)
 		}
@@ -289,11 +292,20 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 	} else {
 		return fmt.Errorf("failed to stat %s: %w", sshDir, err)
 	}
-	if err := os.Chmod(sshDir, 0700); err != nil {
+	dirF, err := os.OpenFile(sshDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("failed to open %s safely: %w", sshDir, err)
+	}
+	if err := dirF.Chmod(0700); err != nil {
+		_ = dirF.Close()
 		return fmt.Errorf("failed to chmod %s: %w", sshDir, err)
 	}
-	if err := os.Chown(sshDir, uid, gid); err != nil {
+	if err := dirF.Chown(uid, gid); err != nil {
+		_ = dirF.Close()
 		return fmt.Errorf("failed to chown %s: %w", sshDir, err)
+	}
+	if err := dirF.Close(); err != nil {
+		return fmt.Errorf("failed to close %s: %w", sshDir, err)
 	}
 
 	authPath := filepath.Join(sshDir, "authorized_keys")
@@ -305,32 +317,22 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 		return fmt.Errorf("failed to stat %s: %w", authPath, err)
 	}
 
-	var authKeys []byte
-	if rf, err := os.OpenFile(authPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
-		rfi, statErr := rf.Stat()
-		if statErr != nil || !rfi.Mode().IsRegular() {
-			_ = rf.Close()
-			return fmt.Errorf("%s is not a regular file", authPath)
-		}
-		authKeys, err = io.ReadAll(rf)
-		_ = rf.Close()
-		if err != nil {
-			return fmt.Errorf("failed to read %s: %w", authPath, err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to open %s for reading: %w", authPath, err)
+	f, err := os.OpenFile(authPath, os.O_RDWR|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open %s: %w", authPath, err)
+	}
+	fi, statErr := f.Stat()
+	if statErr != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("%s is not a regular file", authPath)
+	}
+	authKeys, err := io.ReadAll(f)
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("failed to read %s: %w", authPath, err)
 	}
 
 	if !hasAuthorizedKey(string(authKeys), key) {
-		f, err := os.OpenFile(authPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-		if err != nil {
-			return fmt.Errorf("failed to open %s for writing: %w", authPath, err)
-		}
-		wfi, statErr := f.Stat()
-		if statErr != nil || !wfi.Mode().IsRegular() {
-			_ = f.Close()
-			return fmt.Errorf("%s is not a regular file", authPath)
-		}
 		prefix := ""
 		if len(authKeys) > 0 && !strings.HasSuffix(string(authKeys), "\n") {
 			prefix = "\n"
@@ -339,25 +341,18 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 			_ = f.Close()
 			return fmt.Errorf("failed to write key to %s: %w", authPath, err)
 		}
-		if err := f.Chmod(0600); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("failed to chmod %s: %w", authPath, err)
-		}
-		if err := f.Chown(uid, gid); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("failed to chown %s: %w", authPath, err)
-		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("failed to close %s: %w", authPath, err)
-		}
-		return nil
 	}
 
-	if err := os.Chmod(authPath, 0600); err != nil {
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("failed to chmod %s: %w", authPath, err)
 	}
-	if err := os.Chown(authPath, uid, gid); err != nil {
+	if err := f.Chown(uid, gid); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("failed to chown %s: %w", authPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close %s: %w", authPath, err)
 	}
 	return nil
 }
@@ -499,12 +494,16 @@ func setupSSHKey(key string) {
 		return
 	}
 
-	if outT, err := runSSHDTestDump(checkUser); err == nil {
-		if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
-			rb.Rollback()
-			log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
-			return
-		}
+	outT, err := runSSHDTestDump(checkUser)
+	if err != nil {
+		rb.Rollback()
+		log.Printf("⚠️ Keeping password authentication enabled because sshd -T failed: %v\n", err)
+		return
+	}
+	if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
+		rb.Rollback()
+		log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
+		return
 	}
 
 	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
@@ -520,27 +519,57 @@ func setupSSHKey(key string) {
 	}
 }
 
-func disableSSHSocket(preservePort bool) {
-	preservedPort := ""
-	if preservePort {
-		preservedPort = getCurrentSSHPort()
+func disableSSHSocket() {
+	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
+	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
+	wasActive := strings.TrimSpace(string(outActive)) == "active"
+	enState := strings.TrimSpace(string(outEnabled))
+	wasEnabled := enState == "enabled" || enState == "enabled-runtime"
+
+	preservedPort := getCurrentSSHPort()
+
+	var rb fileRollback
+	if err := rb.Remove("/etc/systemd/system/ssh.socket.d/listen.conf"); err != nil {
+		rb.Rollback()
+		log.Printf("⚠️ Failed to remove ssh.socket listen.conf: %v\n", err)
+		return
 	}
-	_ = os.Remove("/etc/systemd/system/ssh.socket.d/listen.conf")
-	_ = os.Remove("/etc/systemd/system/ssh.socket.d/override.conf")
+	if err := rb.Remove("/etc/systemd/system/ssh.socket.d/override.conf"); err != nil {
+		rb.Rollback()
+		log.Printf("⚠️ Failed to remove ssh.socket override.conf: %v\n", err)
+		return
+	}
+
+	rollbackSocket := func() {
+		rb.Rollback()
+		_ = run("systemctl", "daemon-reload")
+		if wasEnabled {
+			_ = run("systemctl", "enable", "ssh.socket")
+		}
+		if wasActive {
+			_ = run("systemctl", "restart", "ssh.socket")
+		}
+	}
 
 	if err := exec.Command("systemctl", "enable", "sshd").Run(); err != nil {
-		_ = run("systemctl", "enable", "ssh")
+		if err2 := run("systemctl", "enable", "ssh"); err2 != nil {
+			rollbackSocket()
+			return
+		}
 	}
 	// Disable ssh.socket AFTER enabling ssh/sshd because Ubuntu's ssh.service has [Install] Also=ssh.socket
 	_ = run("systemctl", "disable", "--now", "ssh.socket")
 	_ = run("systemctl", "daemon-reload")
 
-	if preservePort && preservedPort != "" && getCurrentSSHPort() != preservedPort {
-		if err := applySSHPort(preservedPort, ""); err == nil {
-			return
-		} else {
-			log.Printf("⚠️ Failed to preserve SSH port %s in sshd_config: %v\n", preservedPort, err)
+	if preservedPort != "" && getCurrentSSHPort() != preservedPort {
+		if err := applySSHPort(preservedPort, ""); err != nil {
+			log.Printf("⚠️ Failed to preserve SSH port %s in sshd_config, rolling back ssh.socket: %v\n", preservedPort, err)
+			rollbackSocket()
 		}
+		return
 	}
-	_ = restartSSHDaemon()
+	if err := restartSSHDaemon(); err != nil {
+		log.Printf("⚠️ Failed to start standalone sshd/ssh, rolling back ssh.socket: %v\n", err)
+		rollbackSocket()
+	}
 }

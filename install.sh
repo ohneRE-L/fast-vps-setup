@@ -136,7 +136,6 @@ echo -e "${GREEN}>>> Checksum verified successfully.${NC}"
 # Атомарная установка бинарника с правами на запуск (без ошибки ETXTBSY)
 mkdir -p "$TARGET_DIR"
 TARGET_TMP="$(mktemp "${TARGET}.tmp.XXXXXX")"
-chmod 0600 "$TARGET_TMP"
 install -m 0755 "$TMP_BIN" "$TARGET_TMP"
 mv -f "$TARGET_TMP" "$TARGET"
 TARGET_TMP=""

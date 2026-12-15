@@ -114,6 +114,16 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 		t.Fatal("expected error when authorized_keys is a symlink")
 	}
 
+	// Symlinked .ssh directory check: must be rejected before touching target dir
+	symDirHome := t.TempDir()
+	victimDir := t.TempDir()
+	if err := os.Symlink(victimDir, filepath.Join(symDirHome, ".ssh")); err != nil {
+		t.Fatalf("symlink .ssh failed: %v", err)
+	}
+	if err := writeAuthorizedKeyToHome(symDirHome, uid, gid, key); err == nil {
+		t.Fatal("expected error when .ssh is a symlink")
+	}
+
 	// FIFO DoS check: named pipe authorized_keys must be rejected immediately without blocking
 	fifoHome := t.TempDir()
 	fifoSSH := filepath.Join(fifoHome, ".ssh")

@@ -803,6 +803,24 @@ func TestOptimalTCPBufferMax(t *testing.T) {
 	}
 }
 
+func TestClampNofileAndRedactSecrets(t *testing.T) {
+	if got := clampNofileAfterSetrlimitFailure(100000, 1048576); got != 100000 {
+		t.Fatalf("expected LXC origMax 100000 to be preserved on EPERM, got %d", got)
+	}
+	if got := clampNofileAfterSetrlimitFailure(^uint64(0), 524288); got != 524288 {
+		t.Fatalf("expected infinity origMax to clamp to nr_open 524288, got %d", got)
+	}
+	if got := clampNofileAfterSetrlimitFailure(1048576, 262144); got != 262144 {
+		t.Fatalf("expected origMax above nr_open to clamp to 262144, got %d", got)
+	}
+
+	raw := "failed applying -password superSecret123 -webBasePath /mySecretPath/"
+	redacted := redactSensitiveArgs(raw, "superSecret123", "mySecretPath")
+	if strings.Contains(redacted, "superSecret123") || strings.Contains(redacted, "mySecretPath") {
+		t.Fatalf("expected secrets to be redacted, got %q", redacted)
+	}
+}
+
 func TestOptimalNofileHardLimit(t *testing.T) {
 	tests := []struct {
 		name   string

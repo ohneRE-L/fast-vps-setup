@@ -719,6 +719,25 @@ func parseOptimalTCPBuffer(meminfoContent string) int {
 	}
 }
 
+func clampNofileAfterSetrlimitFailure(origMax, nrOpen uint64) uint64 {
+	if origMax == ^uint64(0) {
+		return parseOptimalNofileHardLimit(origMax, nrOpen)
+	}
+	if nrOpen > 0 && origMax > nrOpen {
+		return nrOpen
+	}
+	return origMax
+}
+
+func redactSensitiveArgs(msg string, secrets ...string) string {
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		}
+	}
+	return msg
+}
+
 func parseOptimalNofileHardLimit(curMax, nrOpen uint64) uint64 {
 	const (
 		minHard            = uint64(524288)

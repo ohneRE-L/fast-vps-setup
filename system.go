@@ -201,6 +201,7 @@ func setUlimits(for3xUI, forTelemt bool) {
 
 	var rLimit syscall.Rlimit
 	hardLimit := parseOptimalNofileHardLimit(0, nrOpen)
+	canPersistPAMLimits := true
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit); err == nil {
 		origMax := rLimit.Max
 		hardLimit = parseOptimalNofileHardLimit(origMax, nrOpen)
@@ -216,14 +217,22 @@ func setUlimits(for3xUI, forTelemt bool) {
 			target.Max = hardLimit
 		}
 		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &target); err != nil {
-			fallbackCur := softTarget
-			if origMax < fallbackCur {
-				fallbackCur = origMax
+			// Unprivileged containers (e.g. LXC without CAP_SYS_RESOURCE) reject raising rlim_max
+			// even when host /proc/sys/fs/nr_open is higher. Clamp persisted limits to origMax so
+			// session required pam_limits.so does not reject future SSH logins with EPERM.
+			hardLimit = clampNofileAfterSetrlimitFailure(origMax, nrOpen)
+			if hardLimit == 0 {
+				canPersistPAMLimits = false
+			}
+			fallbackCur := uint64(65535)
+			if hardLimit < fallbackCur {
+				fallbackCur = hardLimit
 			}
 			if rLimit.Cur < fallbackCur {
 				fallback := syscall.Rlimit{Cur: fallbackCur, Max: origMax}
 				if err2 := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &fallback); err2 != nil {
 					log.Printf("⚠️ Failed to set RLIMIT_NOFILE: %v\n", err2)
+					canPersistPAMLimits = false
 				}
 			}
 		}
@@ -238,12 +247,14 @@ func setUlimits(for3xUI, forTelemt bool) {
 		sysdSoft = hardLimit
 	}
 
-	if err := os.MkdirAll("/etc/security/limits.d", 0755); err != nil {
-		log.Printf("⚠️ Failed to create /etc/security/limits.d: %v\n", err)
-	} else {
-		content := fmt.Sprintf("* soft nofile %d\n* hard nofile %d\nroot soft nofile %d\nroot hard nofile %d\n", softLimit, hardLimit, softLimit, hardLimit)
-		if err := os.WriteFile("/etc/security/limits.d/99-custom.conf", []byte(content), 0644); err != nil {
-			log.Printf("⚠️ Failed to write /etc/security/limits.d/99-custom.conf: %v\n", err)
+	if canPersistPAMLimits && hardLimit > 0 {
+		if err := os.MkdirAll("/etc/security/limits.d", 0755); err != nil {
+			log.Printf("⚠️ Failed to create /etc/security/limits.d: %v\n", err)
+		} else {
+			content := fmt.Sprintf("* soft nofile %d\n* hard nofile %d\nroot soft nofile %d\nroot hard nofile %d\n", softLimit, hardLimit, softLimit, hardLimit)
+			if err := os.WriteFile("/etc/security/limits.d/99-custom.conf", []byte(content), 0644); err != nil {
+				log.Printf("⚠️ Failed to write /etc/security/limits.d/99-custom.conf: %v\n", err)
+			}
 		}
 	}
 
@@ -532,10 +543,7 @@ func finalConfig(user, pass, path string) error {
 
 	fullPath := "/" + path + "/"
 	if out, err := exec.Command("/usr/local/x-ui/x-ui", "setting", "-username", user, "-password", pass, "-port", "3", "-webBasePath", fullPath).CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if pass != "" {
-			msg = strings.ReplaceAll(msg, pass, "[REDACTED]")
-		}
+		msg := redactSensitiveArgs(strings.TrimSpace(string(out)), pass, path)
 		return fmt.Errorf("x-ui setting command failed: %w (%s)", err, msg)
 	}
 

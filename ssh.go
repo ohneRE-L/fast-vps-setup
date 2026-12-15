@@ -304,23 +304,18 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 		_ = dirF.Close()
 		return fmt.Errorf("failed to chown %s: %w", sshDir, err)
 	}
-	if err := dirF.Close(); err != nil {
-		return fmt.Errorf("failed to close %s: %w", sshDir, err)
-	}
 
 	authPath := filepath.Join(sshDir, "authorized_keys")
-	if fi, err := os.Lstat(authPath); err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a regular file (%s)", authPath, fi.Mode())
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to stat %s: %w", authPath, err)
+	openFlags := syscall.O_RDWR | syscall.O_CREAT | syscall.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	fd, openErr := syscall.Openat(int(dirF.Fd()), "authorized_keys", openFlags, 0600)
+	if closeErr := dirF.Close(); closeErr != nil && openErr == nil {
+		_ = syscall.Close(fd)
+		return fmt.Errorf("failed to close %s: %w", sshDir, closeErr)
 	}
-
-	f, err := os.OpenFile(authPath, os.O_RDWR|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to open %s: %w", authPath, err)
+	if openErr != nil {
+		return fmt.Errorf("failed to open %s: %w", authPath, openErr)
 	}
+	f := os.NewFile(uintptr(fd), authPath)
 	fi, statErr := f.Stat()
 	if statErr != nil || !fi.Mode().IsRegular() {
 		_ = f.Close()
@@ -520,11 +515,14 @@ func setupSSHKey(key string) {
 }
 
 func disableSSHSocket() {
+	socketExists := exec.Command("systemctl", "cat", "ssh.socket").Run() == nil
 	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
 	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
 	wasActive := strings.TrimSpace(string(outActive)) == "active"
 	enState := strings.TrimSpace(string(outEnabled))
 	wasEnabled := enState == "enabled" || enState == "enabled-runtime"
+	sshWasActive := isServiceActive("ssh")
+	sshdWasActive := !sshWasActive && isServiceActive("sshd")
 
 	preservedPort := getCurrentSSHPort()
 
@@ -547,7 +545,16 @@ func disableSSHSocket() {
 			_ = run("systemctl", "enable", "ssh.socket")
 		}
 		if wasActive {
-			_ = run("systemctl", "restart", "ssh.socket")
+			if err := exec.Command("systemctl", "restart", "ssh.socket").Run(); err != nil {
+				_ = exec.Command("systemctl", "stop", "ssh").Run()
+				_ = exec.Command("systemctl", "stop", "sshd").Run()
+				_ = run("systemctl", "restart", "ssh.socket")
+			}
+			if sshWasActive || isServiceActive("ssh") {
+				_ = run("systemctl", "restart", "ssh")
+			} else if sshdWasActive || isServiceActive("sshd") {
+				_ = run("systemctl", "restart", "sshd")
+			}
 		}
 	}
 
@@ -558,7 +565,9 @@ func disableSSHSocket() {
 		}
 	}
 	// Disable ssh.socket AFTER enabling ssh/sshd because Ubuntu's ssh.service has [Install] Also=ssh.socket
-	_ = run("systemctl", "disable", "--now", "ssh.socket")
+	if socketExists || wasActive || wasEnabled {
+		_ = run("systemctl", "disable", "--now", "ssh.socket")
+	}
 	_ = run("systemctl", "daemon-reload")
 
 	if preservedPort != "" && getCurrentSSHPort() != preservedPort {

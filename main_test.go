@@ -81,7 +81,7 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 	home := t.TempDir()
 	uid := os.Getuid()
 	gid := os.Getgid()
-	key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "admin@vps", make([]byte, 36))
+	key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "admin@vps", encodeSSHWireFields(make([]byte, 32)))
 
 	if err := writeAuthorizedKeyToHome(home, uid, gid, key); err != nil {
 		t.Fatalf("writeAuthorizedKeyToHome failed: %v", err)

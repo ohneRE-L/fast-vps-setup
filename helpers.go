@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -343,6 +344,59 @@ func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
 	return nil
 }
 
+func expandSSHDAuthorizedKeysPath(pattern, homeDir, username, uidStr string) string {
+	var b strings.Builder
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '%' && i+1 < len(pattern) {
+			i++
+			switch pattern[i] {
+			case '%':
+				b.WriteByte('%')
+			case 'h':
+				b.WriteString(homeDir)
+			case 'u':
+				b.WriteString(username)
+			case 'U':
+				b.WriteString(uidStr)
+			default:
+				b.WriteByte('%')
+				b.WriteByte(pattern[i])
+			}
+			continue
+		}
+		b.WriteByte(pattern[i])
+	}
+	expanded := b.String()
+	if !path.IsAbs(expanded) {
+		expanded = path.Join(homeDir, expanded)
+	}
+	return path.Clean(expanded)
+}
+
+func validateEffectiveSSHDKeyFile(sshdTOutput, homeDir, username, uidStr string) error {
+	cleanHome := path.Clean(homeDir)
+	if cleanHome == "" || !path.IsAbs(cleanHome) {
+		return fmt.Errorf("invalid home directory %q", homeDir)
+	}
+	wantPath := path.Join(cleanHome, ".ssh", "authorized_keys")
+	for _, line := range strings.Split(sshdTOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "authorizedkeysfile") {
+			continue
+		}
+		for _, pattern := range fields[1:] {
+			if strings.EqualFold(pattern, "none") {
+				continue
+			}
+			if expandSSHDAuthorizedKeysPath(pattern, cleanHome, username, uidStr) == wantPath {
+				return nil
+			}
+		}
+		return fmt.Errorf("effective AuthorizedKeysFile does not include %s", wantPath)
+	}
+	return fmt.Errorf("sshd -T did not report AuthorizedKeysFile")
+}
+
 func parseSSHSocketListenPort(showOutput string) string {
 	for _, line := range strings.Split(showOutput, "\n") {
 		line = strings.TrimSpace(line)
@@ -517,6 +571,28 @@ func ufwHasAllowPortTCP(ufwStatus, port string) bool {
 	return false
 }
 
+func readSSHWireBytes(b []byte) ([]byte, []byte, bool) {
+	if len(b) < 4 {
+		return nil, nil, false
+	}
+	n := binary.BigEndian.Uint32(b[:4])
+	if uint64(n) > uint64(len(b)-4) {
+		return nil, nil, false
+	}
+	end := 4 + int(n)
+	return b[4:end], b[end:], true
+}
+
+func isValidECDSAPoint(q []byte, coordLen int) bool {
+	if len(q) == 1+2*coordLen && q[0] == 0x04 {
+		return true
+	}
+	if len(q) == 1+coordLen && (q[0] == 0x02 || q[0] == 0x03) {
+		return true
+	}
+	return false
+}
+
 func isValidSSHPublicKey(k string) bool {
 	k = strings.Trim(k, " \t")
 	if k == "" {
@@ -539,15 +615,59 @@ func isValidSSHPublicKey(k string) bool {
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(parts[1])
-	if err != nil || len(decoded) < 4 {
+	if err != nil {
 		return false
 	}
 
-	algoLen := binary.BigEndian.Uint32(decoded[:4])
-	if algoLen == 0 || uint64(algoLen) >= uint64(len(decoded)-4) {
+	algo, rest, ok := readSSHWireBytes(decoded)
+	if !ok || string(algo) != keyType {
 		return false
 	}
-	return string(decoded[4:4+int(algoLen)]) == keyType
+
+	switch keyType {
+	case "ssh-ed25519":
+		pk, rem, ok := readSSHWireBytes(rest)
+		return ok && len(pk) == 32 && len(rem) == 0
+	case "sk-ssh-ed25519@openssh.com":
+		pk, rest2, ok := readSSHWireBytes(rest)
+		if !ok || len(pk) != 32 {
+			return false
+		}
+		app, rem, ok := readSSHWireBytes(rest2)
+		return ok && len(app) > 0 && len(rem) == 0
+	case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+		wantCurve := strings.TrimPrefix(keyType, "ecdsa-sha2-")
+		coordLen := map[string]int{"nistp256": 32, "nistp384": 48, "nistp521": 66}[wantCurve]
+		curve, rest2, ok := readSSHWireBytes(rest)
+		if !ok || string(curve) != wantCurve {
+			return false
+		}
+		q, rem, ok := readSSHWireBytes(rest2)
+		return ok && len(rem) == 0 && isValidECDSAPoint(q, coordLen)
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		curve, rest2, ok := readSSHWireBytes(rest)
+		if !ok || string(curve) != "nistp256" {
+			return false
+		}
+		q, rest3, ok := readSSHWireBytes(rest2)
+		if !ok || !isValidECDSAPoint(q, 32) {
+			return false
+		}
+		app, rem, ok := readSSHWireBytes(rest3)
+		return ok && len(app) > 0 && len(rem) == 0
+	case "ssh-rsa":
+		e, rest2, ok := readSSHWireBytes(rest)
+		if !ok || len(e) == 0 {
+			return false
+		}
+		n, rem, ok := readSSHWireBytes(rest2)
+		if len(n) > 0 && n[0] == 0x00 {
+			n = n[1:]
+		}
+		return ok && len(rem) == 0 && len(n) >= 128
+	default:
+		return false
+	}
 }
 
 func hasAuthorizedKey(authKeysContent, key string) bool {

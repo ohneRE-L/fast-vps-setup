@@ -371,6 +371,8 @@ func setupSSHKey(key string) {
 
 	hasSudoTarget := false
 	checkUser := "root"
+	checkHome := "/root"
+	checkUID := "0"
 	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
 		u, err := user.Lookup(sudoUser)
 		if err != nil {
@@ -389,6 +391,8 @@ func setupSSHKey(key string) {
 		}
 		hasSudoTarget = true
 		checkUser = sudoUser
+		checkHome = u.HomeDir
+		checkUID = u.Uid
 	}
 
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
@@ -500,17 +504,34 @@ func setupSSHKey(key string) {
 		log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
 		return
 	}
+	if err := validateEffectiveSSHDKeyFile(string(outT), checkHome, checkUser, checkUID); err != nil {
+		rb.Rollback()
+		log.Printf("⚠️ Keeping password authentication enabled because key path for %s is not effective: %v\n", checkUser, err)
+		return
+	}
 
 	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
 	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
 	if isSSHSocketActive(string(outActive), string(outEnabled)) {
+		activeUnit := ""
 		if isServiceActive("ssh") {
-			_ = run("systemctl", "restart", "ssh")
+			activeUnit = "ssh"
 		} else if isServiceActive("sshd") {
-			_ = run("systemctl", "restart", "sshd")
+			activeUnit = "sshd"
+		}
+		if activeUnit != "" {
+			if err := run("systemctl", "restart", activeUnit); err != nil {
+				rb.Rollback()
+				_ = run("systemctl", "restart", activeUnit)
+				log.Printf("⚠️ SSH restart failed, configuration changes rolled back: %v\n", err)
+			}
 		}
 	} else {
-		_ = restartSSHDaemon()
+		if err := restartSSHDaemon(); err != nil {
+			rb.Rollback()
+			_ = restartSSHDaemon()
+			log.Printf("⚠️ SSH restart failed, configuration changes rolled back: %v\n", err)
+		}
 	}
 }
 

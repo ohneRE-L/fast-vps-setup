@@ -17,6 +17,17 @@ import (
 	"time"
 )
 
+func encodeSSHWireFields(fields ...[]byte) []byte {
+	var out []byte
+	lenBuf := make([]byte, 4)
+	for _, f := range fields {
+		binary.BigEndian.PutUint32(lenBuf, uint32(len(f)))
+		out = append(out, lenBuf...)
+		out = append(out, f...)
+	}
+	return out
+}
+
 func makeWireSSHKey(wireAlgo, textType, comment string, payload []byte) string {
 	var raw []byte
 	lenBuf := make([]byte, 4)
@@ -400,12 +411,149 @@ func TestValidateEffectiveSSHDKeyAuth(t *testing.T) {
 	}
 }
 
+func TestValidateEffectiveSSHDKeyFile(t *testing.T) {
+	tests := []struct {
+		name     string
+		dump     string
+		homeDir  string
+		user     string
+		uid      string
+		wantPass bool
+	}{
+		{
+			name:     "default relative authorized_keys",
+			dump:     "authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: true,
+		},
+		{
+			name:     "percent-h home token",
+			dump:     "authorizedkeysfile %h/.ssh/authorized_keys\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: true,
+		},
+		{
+			name:     "percent-u user token matching home",
+			dump:     "authorizedkeysfile /home/%u/.ssh/authorized_keys\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: true,
+		},
+		{
+			name:     "percent-u token mismatch rejected (regression for empty %u)",
+			dump:     "authorizedkeysfile /root/%u/.ssh/authorized_keys\n",
+			homeDir:  "/root",
+			user:     "root",
+			uid:      "0",
+			wantPass: false,
+		},
+		{
+			name:     "percent-U uid token mismatch",
+			dump:     "authorizedkeysfile /var/ssh/%U/authorized_keys\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: false,
+		},
+		{
+			name:     "percent-U uid suffix mismatch",
+			dump:     "authorizedkeysfile /home/admin/.ssh/authorized_keys_%U\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: false,
+		},
+		{
+			name:     "none followed by default pattern",
+			dump:     "authorizedkeysfile none .ssh/authorized_keys\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: true,
+		},
+		{
+			name:     "none only rejected",
+			dump:     "authorizedkeysfile none\n",
+			homeDir:  "/root",
+			user:     "root",
+			uid:      "0",
+			wantPass: false,
+		},
+		{
+			name:     "custom path rejected",
+			dump:     "authorizedkeysfile /etc/ssh/keys/%u\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: false,
+		},
+		{
+			name:     "missing AuthorizedKeysFile rejected",
+			dump:     "passwordauthentication no\n",
+			homeDir:  "/home/admin",
+			user:     "admin",
+			uid:      "1000",
+			wantPass: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateEffectiveSSHDKeyFile(tt.dump, tt.homeDir, tt.user, tt.uid)
+			if (err == nil) != tt.wantPass {
+				t.Fatalf("validateEffectiveSSHDKeyFile() err = %v, wantPass = %v", err, tt.wantPass)
+			}
+		})
+	}
+}
+
 func TestIsValidSSHPublicKey(t *testing.T) {
-	validEd25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "user@host", make([]byte, 36))
-	validRSA := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", make([]byte, 64))
-	validSK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "yubikey", make([]byte, 40))
-	mismatchedWire := makeWireSSHKey("ssh-rsa", "ssh-ed25519", "user@host", make([]byte, 36))
+	validEd25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "user@host", encodeSSHWireFields(make([]byte, 32)))
+	validRSA := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, append([]byte{0x01}, make([]byte, 127)...)))
+	validRSALeadingZero := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, append([]byte{0x00, 0x80}, make([]byte, 127)...)))
+	ecdsaPoint := func(coordLen int) []byte {
+		p := make([]byte, 1+2*coordLen)
+		p[0] = 0x04
+		return p
+	}
+	ecdsaCompressed := func(coordLen int) []byte {
+		p := make([]byte, 1+coordLen)
+		p[0] = 0x02
+		return p
+	}
+	validP256 := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32)))
+	validP256Compressed := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), ecdsaCompressed(32)))
+	validP384 := makeWireSSHKey("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(48)))
+	validP521 := makeWireSSHKey("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "", encodeSSHWireFields([]byte("nistp521"), ecdsaPoint(66)))
+	validSK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "yubikey", encodeSSHWireFields(make([]byte, 32), []byte("ssh:")))
+	validSKECDSA := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "yubikey", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32), []byte("ssh:")))
+
+	mismatchedWire := makeWireSSHKey("ssh-rsa", "ssh-ed25519", "user@host", encodeSSHWireFields(make([]byte, 32)))
 	noPayloadWire := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", nil)
+
+	truncEd25519Short := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", encodeSSHWireFields(make([]byte, 31)))
+	ed25519Body := encodeSSHWireFields(make([]byte, 32))
+	truncEd25519Cut := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", ed25519Body[:len(ed25519Body)-1])
+	extraEd25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", append(encodeSSHWireFields(make([]byte, 32)), 0x01))
+
+	truncRSASmallMod := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, make([]byte, 64)))
+	rsaBody := encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, append([]byte{0x01}, make([]byte, 127)...))
+	truncRSACut := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", rsaBody[:len(rsaBody)-1])
+
+	truncP256Short := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), make([]byte, 32)))
+	badP256Prefix := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), append([]byte{0x05}, make([]byte, 64)...)))
+	mismatchP256Curve := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(32)))
+
+	truncSKNoApp := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 32)))
+	emptySKApp := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 32), nil))
+	trailingSKBytes := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", append(encodeSSHWireFields(make([]byte, 32), []byte("ssh:")), 0, 0, 0, 0, 0))
+	truncSKShortPK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 31), []byte("ssh:")))
+	truncSKECDSANoApp := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32)))
 
 	overflowRaw := make([]byte, 4+len("ssh-ed25519")+8)
 	binary.BigEndian.PutUint32(overflowRaw[:4], 0x7fffffff)
@@ -423,12 +571,31 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 	}{
 		{"valid ed25519", validEd25519, true},
 		{"valid rsa without comment", validRSA, true},
+		{"valid rsa with mpint leading zero", validRSALeadingZero, true},
+		{"valid ecdsa p256", validP256, true},
+		{"valid ecdsa p256 compressed", validP256Compressed, true},
+		{"valid ecdsa p384", validP384, true},
+		{"valid ecdsa p521", validP521, true},
 		{"valid sk-ssh-ed25519", validSK, true},
+		{"valid sk-ecdsa-p256", validSKECDSA, true},
 		{"empty", "", false},
 		{"prefix bypass ssh-ed25519foo", "ssh-ed25519foo " + strings.Fields(validEd25519)[1], false},
 		{"non-base64 body", "ssh-ed25519 not-base64!!!", false},
 		{"wire algorithm mismatch", mismatchedWire, false},
 		{"wire header only without key payload", noPayloadWire, false},
+		{"truncated ed25519 31-byte pk", truncEd25519Short, false},
+		{"truncated ed25519 1-byte cut", truncEd25519Cut, false},
+		{"trailing bytes after ed25519", extraEd25519, false},
+		{"truncated rsa modulus < 1024 bits", truncRSASmallMod, false},
+		{"truncated rsa wire payload", truncRSACut, false},
+		{"truncated ecdsa p256 point", truncP256Short, false},
+		{"invalid ecdsa p256 point prefix", badP256Prefix, false},
+		{"mismatched ecdsa p256 curve name", mismatchP256Curve, false},
+		{"truncated sk-ed25519 missing app", truncSKNoApp, false},
+		{"truncated sk-ed25519 empty app", emptySKApp, false},
+		{"trailing bytes after sk-ed25519", trailingSKBytes, false},
+		{"truncated sk-ed25519 short pk", truncSKShortPK, false},
+		{"truncated sk-ecdsa missing app", truncSKECDSANoApp, false},
 		{"oversized 0x7fffffff algoLen (32-bit overflow check)", overflowKey, false},
 		{"oversized 0xffffffff algoLen (uint32 check)", highBitKey, false},
 		{"newline injection", validEd25519 + "\ncommand=\"id\" " + validRSA, false},
@@ -447,8 +614,8 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 }
 
 func TestHasAuthorizedKey(t *testing.T) {
-	key1 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "laptop", make([]byte, 36))
-	key1OtherComment := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "desktop", make([]byte, 36))
+	key1 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "laptop", encodeSSHWireFields(make([]byte, 32)))
+	key1OtherComment := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "desktop", encodeSSHWireFields(make([]byte, 32)))
 
 	tests := []struct {
 		name    string

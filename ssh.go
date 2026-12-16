@@ -22,10 +22,10 @@ func runSSHDTestDump(targetUser string) ([]byte, error) {
 		targetUser = "root"
 	}
 	out, err := exec.Command("sshd", "-T", "-C", fmt.Sprintf("user=%s,host=localhost,addr=127.0.0.1", targetUser)).Output()
-	if err == nil {
-		return out, nil
+	if err != nil {
+		return nil, fmt.Errorf("sshd -T -C for user %q failed: %w", targetUser, err)
 	}
-	return exec.Command("sshd", "-T").Output()
+	return out, nil
 }
 
 func restartSSHDaemon() error {
@@ -177,13 +177,13 @@ func applySSHPort(port, prevPort string) error {
 	if ufwStatus, err := ufwCmd.Output(); err == nil && strings.Contains(string(ufwStatus), "Status: active") {
 		ufwActive = true
 		alreadyAllowed := ufwHasAllowPortTCP(string(ufwStatus), port)
-		if err := run("ufw", "prepend", "allow", port+"/tcp", "comment", "SSH"); err != nil {
+		if err := exec.Command("ufw", "prepend", "allow", port+"/tcp", "comment", "SSH").Run(); err != nil {
 			if err := run("ufw", "allow", port+"/tcp", "comment", "SSH"); err != nil {
 				rb.Rollback()
 				return fmt.Errorf("failed to allow SSH port %s in active UFW: %w", port, err)
 			}
 		}
-		ufwRuleAdded = !alreadyAllowed && port != prevPort
+		ufwRuleAdded = !alreadyAllowed
 		_ = run("ufw", "reload")
 	}
 	cleanupUFWOnRollback := func() {
@@ -360,11 +360,13 @@ func setupSSHKey(key string) {
 
 	if _, err := os.Lstat("/root"); os.IsNotExist(err) {
 		if err := os.MkdirAll("/root", 0700); err != nil {
+			operationWarnings = true
 			log.Printf("❌ Failed to create /root: %v\n", err)
 			return
 		}
 	}
 	if err := writeAuthorizedKeyToHome("/root", 0, 0, key); err != nil {
+		operationWarnings = true
 		log.Printf("❌ Failed to install SSH key for root: %v. Password auth will NOT be disabled!\n", err)
 		return
 	}
@@ -376,16 +378,19 @@ func setupSSHKey(key string) {
 	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
 		u, err := user.Lookup(sudoUser)
 		if err != nil {
+			operationWarnings = true
 			log.Printf("❌ Failed to look up SUDO_USER %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
 			return
 		}
 		uid, errU := strconv.Atoi(u.Uid)
 		gid, errG := strconv.Atoi(u.Gid)
 		if errU != nil || errG != nil {
+			operationWarnings = true
 			log.Printf("❌ Invalid UID/GID for SUDO_USER %q (%s:%s). Password auth will NOT be disabled!\n", sudoUser, u.Uid, u.Gid)
 			return
 		}
 		if err := writeAuthorizedKeyToHome(u.HomeDir, uid, gid, key); err != nil {
+			operationWarnings = true
 			log.Printf("❌ Failed to install SSH key for sudo user %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
 			return
 		}
@@ -405,16 +410,19 @@ func setupSSHKey(key string) {
 
 	if useDropIn {
 		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to create /etc/ssh/sshd_config.d: %v\n", err)
 			return
 		}
 		dropinCfg := "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
 		if err := rb.WriteFile(dropinPath, []byte(dropinCfg), 0644); err != nil {
+			operationWarnings = true
 			rb.Rollback()
 			log.Printf("⚠️ Failed to write %s: %v\n", dropinPath, err)
 			return
 		}
 		if err := rb.Remove(legacyDropinPath); err != nil {
+			operationWarnings = true
 			rb.Rollback()
 			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
 			return
@@ -427,6 +435,7 @@ func setupSSHKey(key string) {
 				if dData, err := os.ReadFile(p); err == nil {
 					if updatedDropIn, changed := commentWeakSSHDAuthDirectives(string(dData)); changed {
 						if err := rb.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
+							operationWarnings = true
 							rb.Rollback()
 							log.Printf("⚠️ Failed to update %s: %v\n", p, err)
 							return
@@ -437,11 +446,13 @@ func setupSSHKey(key string) {
 		}
 	} else {
 		if err := rb.Remove(dropinPath); err != nil {
+			operationWarnings = true
 			rb.Rollback()
 			log.Printf("⚠️ Failed to remove %s: %v\n", dropinPath, err)
 			return
 		}
 		if err := rb.Remove(legacyDropinPath); err != nil {
+			operationWarnings = true
 			rb.Rollback()
 			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
 			return
@@ -456,6 +467,7 @@ func setupSSHKey(key string) {
 			newCfg := updateLegacySSHDPasswordAuth(cfgStr, true)
 			if newCfg != cfgStr {
 				if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
+					operationWarnings = true
 					rb.Rollback()
 					log.Printf("⚠️ Failed to write /etc/ssh/sshd_config: %v\n", err)
 					return
@@ -471,6 +483,7 @@ func setupSSHKey(key string) {
 		if useDropIn {
 			dropinCfgFallback := "PubkeyAuthentication yes\nPasswordAuthentication no\nChallengeResponseAuthentication no\n"
 			if err := rb.WriteFile(dropinPath, []byte(dropinCfgFallback), 0644); err != nil {
+				operationWarnings = true
 				rb.Rollback()
 				log.Printf("⚠️ Failed to rewrite %s: %v\n", dropinPath, err)
 				return
@@ -479,6 +492,7 @@ func setupSSHKey(key string) {
 		if needMainCfgUpdate {
 			fallbackMain := updateLegacySSHDPasswordAuth(string(prevMainCfg), false)
 			if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(fallbackMain), 0644); err != nil {
+				operationWarnings = true
 				rb.Rollback()
 				log.Printf("⚠️ Failed to rewrite /etc/ssh/sshd_config: %v\n", err)
 				return
@@ -488,6 +502,7 @@ func setupSSHKey(key string) {
 	}
 
 	if valErr != nil {
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("❌ sshd -t failed, changes rolled back: %v (%s)\n", valErr, strings.TrimSpace(string(out)))
 		return
@@ -495,16 +510,19 @@ func setupSSHKey(key string) {
 
 	outT, err := runSSHDTestDump(checkUser)
 	if err != nil {
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("⚠️ Keeping password authentication enabled because sshd -T failed: %v\n", err)
 		return
 	}
 	if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
 		return
 	}
 	if err := validateEffectiveSSHDKeyFile(string(outT), checkHome, checkUser, checkUID); err != nil {
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("⚠️ Keeping password authentication enabled because key path for %s is not effective: %v\n", checkUser, err)
 		return
@@ -521,6 +539,7 @@ func setupSSHKey(key string) {
 		}
 		if activeUnit != "" {
 			if err := run("systemctl", "restart", activeUnit); err != nil {
+				operationWarnings = true
 				rb.Rollback()
 				_ = run("systemctl", "restart", activeUnit)
 				log.Printf("⚠️ SSH restart failed, configuration changes rolled back: %v\n", err)
@@ -528,6 +547,7 @@ func setupSSHKey(key string) {
 		}
 	} else {
 		if err := restartSSHDaemon(); err != nil {
+			operationWarnings = true
 			rb.Rollback()
 			_ = restartSSHDaemon()
 			log.Printf("⚠️ SSH restart failed, configuration changes rolled back: %v\n", err)
@@ -536,6 +556,7 @@ func setupSSHKey(key string) {
 }
 
 func disableSSHSocket() {
+	failed := false
 	socketExists := exec.Command("systemctl", "cat", "ssh.socket").Run() == nil
 	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
 	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
@@ -549,11 +570,15 @@ func disableSSHSocket() {
 
 	var rb fileRollback
 	if err := rb.Remove("/etc/systemd/system/ssh.socket.d/listen.conf"); err != nil {
+		failed = true
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("⚠️ Failed to remove ssh.socket listen.conf: %v\n", err)
 		return
 	}
 	if err := rb.Remove("/etc/systemd/system/ssh.socket.d/override.conf"); err != nil {
+		failed = true
+		operationWarnings = true
 		rb.Rollback()
 		log.Printf("⚠️ Failed to remove ssh.socket override.conf: %v\n", err)
 		return
@@ -581,25 +606,36 @@ func disableSSHSocket() {
 
 	if err := exec.Command("systemctl", "enable", "sshd").Run(); err != nil {
 		if err2 := run("systemctl", "enable", "ssh"); err2 != nil {
+			failed = true
+			operationWarnings = true
 			rollbackSocket()
 			return
 		}
 	}
 	// Disable ssh.socket AFTER enabling ssh/sshd because Ubuntu's ssh.service has [Install] Also=ssh.socket
 	if socketExists || wasActive || wasEnabled {
-		_ = run("systemctl", "disable", "--now", "ssh.socket")
+		if err := run("systemctl", "disable", "--now", "ssh.socket"); err != nil {
+			failed = true
+		}
 	}
-	_ = run("systemctl", "daemon-reload")
+	if err := run("systemctl", "daemon-reload"); err != nil {
+		failed = true
+	}
 
 	if preservedPort != "" && getCurrentSSHPort() != preservedPort {
 		if err := applySSHPort(preservedPort, ""); err != nil {
 			log.Printf("⚠️ Failed to preserve SSH port %s in sshd_config, rolling back ssh.socket: %v\n", preservedPort, err)
 			rollbackSocket()
+			operationWarnings = true
 		}
 		return
 	}
 	if err := restartSSHDaemon(); err != nil {
+		failed = true
 		log.Printf("⚠️ Failed to start standalone sshd/ssh, rolling back ssh.socket: %v\n", err)
 		rollbackSocket()
+	}
+	if failed {
+		operationWarnings = true
 	}
 }

@@ -14,12 +14,14 @@ import (
 )
 
 var aptUpdated bool
+var operationWarnings bool
 
 func run(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Command '%s %s' failed: %v\n", name, strings.Join(args, " "), err)
 		return err
 	}
@@ -263,6 +265,7 @@ func main() {
 	if changeSSHPortChoice {
 		fmt.Println("\n" + T.SSHChange + sshPort)
 		if err := applySSHPort(sshPort, initialSSHPort); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
 			sshPort = getCurrentSSHPort()
 		} else {
@@ -294,7 +297,9 @@ func main() {
 		}
 		has3xUI := install3xUI || fileExists("/usr/local/x-ui/x-ui")
 		hasTelemt := installTelemtChoice || fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
-		configureUFW(sshPort, stalePort, has3xUI, hasTelemt)
+		if !configureUFW(sshPort, stalePort, has3xUI, hasTelemt) {
+			operationWarnings = true
+		}
 	}
 
 	if install3xUI || installTelemtChoice {
@@ -312,6 +317,7 @@ func main() {
 	if install3xUI {
 		fmt.Println("\n" + T.Installing3x)
 		if err := install3xUIOfficial(); err != nil {
+			operationWarnings = true
 			log.Printf("❌ 3x-ui installation failed: %v\n", err)
 		} else {
 			xuiDownloadOK = true
@@ -321,6 +327,7 @@ func main() {
 	if installTelemtChoice {
 		fmt.Println("\n" + T.InstallingTelemt)
 		if err := installTelemt(); err != nil {
+			operationWarnings = true
 			log.Printf("❌ telemt installation failed: %v\n", err)
 		}
 	}
@@ -329,6 +336,7 @@ func main() {
 	if install3xUI && xuiDownloadOK {
 		fmt.Println("\n" + T.Finalizing)
 		if err := finalConfig(adminUser, adminPass, secretPath); err != nil {
+			operationWarnings = true
 			log.Printf("❌ 3x-ui configuration failed: %v\n", err)
 		} else {
 			xuiConfiguredOK = true
@@ -349,7 +357,11 @@ func main() {
 	}
 
 	fmt.Println("\n" + strings.Repeat("=", 50))
-	fmt.Println(T.Success)
+	if operationWarnings {
+		fmt.Println(T.CompletedWithWarnings)
+	} else {
+		fmt.Println(T.Success)
+	}
 	fmt.Println(strings.Repeat("=", 50))
 	if xuiConfiguredOK {
 		ip := getIP()

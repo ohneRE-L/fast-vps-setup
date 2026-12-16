@@ -16,9 +16,12 @@ import (
 )
 
 func installBasicUtilities() {
-	_ = aptInstall("curl", "wget", "jq", "socat", "tar", "unzip", "ca-certificates")
+	if err := aptInstall("curl", "wget", "jq", "socat", "tar", "unzip", "ca-certificates"); err != nil {
+		operationWarnings = true
+	}
 	optional := []string{"htop", "iftop", "iotop", "net-tools", "dnsutils"}
 	if err := aptInstall(optional...); err != nil {
+		operationWarnings = true
 		for _, pkg := range optional {
 			_ = aptInstall(pkg)
 		}
@@ -115,10 +118,12 @@ func setupSwap() {
 
 	if fi, err := os.Lstat("/swapfile"); err == nil {
 		if !fi.Mode().IsRegular() {
+			operationWarnings = true
 			log.Printf("⚠️ /swapfile is not a regular file (%s), refusing to use or overwrite it\n", fi.Mode())
 			return
 		}
 		if out, labelErr := exec.Command("blkid", "-p", "-o", "value", "-s", "TYPE", "/swapfile").Output(); labelErr != nil || strings.TrimSpace(string(out)) != "swap" {
+			operationWarnings = true
 			log.Printf("⚠️ Existing /swapfile is not confirmed as swap, refusing to modify or remove it\n")
 			return
 		}
@@ -131,6 +136,7 @@ func setupSwap() {
 		}
 		msg := strings.TrimSpace(string(swOut))
 		if isSwapPermissionDenied(msg) || isSwapPermissionDenied(err.Error()) {
+			operationWarnings = true
 			log.Printf("⚠️ Swap activation is not permitted in this environment (%s); skipping swap setup\n", msg)
 			return
 		}
@@ -143,12 +149,14 @@ func setupSwap() {
 		freeBytes := uint64(st.Bavail) * uint64(st.Bsize)
 		const minFreeBytes = uint64(3584) << 20 // 3.5 GiB
 		if freeBytes < minFreeBytes {
+			operationWarnings = true
 			log.Printf("⚠️ Insufficient free disk space on / (%d MB free, need >= 3584 MB); skipping 2 GB swapfile\n", freeBytes>>20)
 			return
 		}
 	}
 
 	if err := precreateSwapfile(); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to pre-create /swapfile: %v\n", err)
 		return
 	}
@@ -161,6 +169,7 @@ func setupSwap() {
 		} else {
 			_ = os.Remove("/swapfile")
 			if permDenied {
+				operationWarnings = true
 				log.Printf("⚠️ Swap activation not permitted in this container/kernel (%v); skipping dd retry\n", actErr)
 				return
 			}
@@ -172,15 +181,18 @@ func setupSwap() {
 
 	if !created {
 		if err := precreateSwapfile(); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to pre-create /swapfile for dd: %v\n", err)
 			return
 		}
 		if err := run("dd", "if=/dev/zero", "of=/swapfile", "bs=1M", "count=2048", "status=none"); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ dd failed to create /swapfile: %v\n", err)
 			_ = os.Remove("/swapfile")
 			return
 		}
 		if _, err := activateNewSwapfile(); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to activate /swapfile: %v\n", err)
 			_ = os.Remove("/swapfile")
 			return
@@ -350,24 +362,25 @@ func deleteUFWSSHPort(oldPort string) {
 	}
 }
 
-func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
+func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) bool {
+	ok := true
 	if err := aptInstall("ufw"); err != nil {
 		log.Printf("⚠️ Failed to install ufw: %v\n", err)
-		return
+		return false
 	}
 	if err := run("ufw", "default", "deny", "incoming"); err != nil {
 		log.Printf("⚠️ Failed to set ufw default deny incoming: %v\n", err)
-		return
+		return false
 	}
 	if err := run("ufw", "default", "allow", "outgoing"); err != nil {
 		log.Printf("⚠️ Failed to set ufw default allow outgoing: %v\n", err)
-		return
+		return false
 	}
 
-	if err := run("ufw", "prepend", "allow", sshPort+"/tcp", "comment", "SSH"); err != nil {
+	if err := exec.Command("ufw", "prepend", "allow", sshPort+"/tcp", "comment", "SSH").Run(); err != nil {
 		if err := run("ufw", "allow", sshPort+"/tcp", "comment", "SSH"); err != nil {
 			log.Printf("❌ Failed to allow SSH port %s in UFW: %v. Aborting UFW activation to prevent lockout!\n", sshPort, err)
-			return
+			return false
 		}
 	}
 	if prevSSHPort != "" && prevSSHPort != sshPort {
@@ -375,20 +388,30 @@ func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) {
 	}
 
 	if allow3xUI || allowTelemt {
-		_ = run("ufw", "allow", "443", "comment", "VPN")
+		if err := run("ufw", "allow", "443", "comment", "VPN"); err != nil {
+			ok = false
+		}
 	}
 	if allow3xUI {
-		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
-		_ = run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION")
+		if err := run("ufw", "allow", "3/tcp", "comment", "PANEL"); err != nil {
+			ok = false
+		}
+		if err := run("ufw", "allow", "10443/tcp", "comment", "SUBSCRIPTION"); err != nil {
+			ok = false
+		}
 	}
 	if allowTelemt {
-		_ = run("ufw", "allow", "8443/tcp", "comment", "telemt")
+		if err := run("ufw", "allow", "8443/tcp", "comment", "telemt"); err != nil {
+			ok = false
+		}
 	}
 	_ = run("ufw", "deny", "9000", "comment", "nginx")
 	_ = run("ufw", "deny", "40000", "comment", "warp")
 	if err := run("ufw", "--force", "enable"); err != nil {
 		log.Printf("⚠️ Failed to enable UFW: %v\n", err)
+		ok = false
 	}
+	return ok
 }
 
 func downloadScriptToTemp(rawURL string) (string, error) {
@@ -448,6 +471,7 @@ func setupWarpWatchdog() {
 	_, errCLI := exec.LookPath("warp-cli")
 	_, errSvc := exec.LookPath("warp-svc")
 	if errCLI != nil && errSvc != nil && !fileExists("/usr/bin/warp-svc") {
+		operationWarnings = true
 		fmt.Println("⚠️ " + T.WarpNotInstalled)
 		return
 	}
@@ -455,11 +479,14 @@ func setupWarpWatchdog() {
 	if exec.Command("systemctl", "cat", "cron.service").Run() != nil && exec.Command("systemctl", "cat", "crond.service").Run() != nil {
 		ensureAptUpdated()
 		if err := aptInstall("cron"); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to install cron for WARP Watchdog: %v\n", err)
 		}
 	}
 	if err := exec.Command("systemctl", "enable", "--now", "cron").Run(); err != nil {
-		_ = exec.Command("systemctl", "enable", "--now", "crond").Run()
+		if fallbackErr := exec.Command("systemctl", "enable", "--now", "crond").Run(); fallbackErr != nil {
+			operationWarnings = true
+		}
 	}
 
 	script := `#!/bin/bash
@@ -494,14 +521,17 @@ else
 fi
 `
 	if err := os.MkdirAll("/usr/local/bin", 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to create /usr/local/bin: %v\n", err)
 		return
 	}
 	if err := os.WriteFile("/usr/local/bin/warp-watchdog.sh", []byte(script), 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /usr/local/bin/warp-watchdog.sh: %v\n", err)
 		return
 	}
 	if err := os.Chmod("/usr/local/bin/warp-watchdog.sh", 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to chmod /usr/local/bin/warp-watchdog.sh: %v\n", err)
 		return
 	}
@@ -509,6 +539,7 @@ fi
 	if err := os.MkdirAll("/etc/cron.d", 0755); err == nil {
 		cronJob := "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n* * * * * root flock -n /run/warp-watchdog.lock /usr/local/bin/warp-watchdog.sh >/dev/null 2>&1\n"
 		if err := os.WriteFile("/etc/cron.d/warp-watchdog", []byte(cronJob), 0644); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to write /etc/cron.d/warp-watchdog: %v\n", err)
 		}
 	}
@@ -516,6 +547,7 @@ fi
 	if err := os.MkdirAll("/etc/logrotate.d", 0755); err == nil {
 		logrotateCfg := "/var/log/warp-watchdog.log {\n    weekly\n    rotate 4\n    compress\n    missingok\n    notifempty\n}\n"
 		if err := os.WriteFile("/etc/logrotate.d/warp-watchdog", []byte(logrotateCfg), 0644); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to write /etc/logrotate.d/warp-watchdog: %v\n", err)
 		}
 	}
@@ -588,10 +620,12 @@ func configureJournald() {
 
 func enableBBR() {
 	if err := run("modprobe", "tcp_bbr"); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ modprobe tcp_bbr failed (kernel may lack tcp_bbr or run inside container): %v\n", err)
 	}
 	_ = os.MkdirAll("/etc/modules-load.d", 0755)
 	if err := os.WriteFile("/etc/modules-load.d/bbr.conf", []byte("tcp_bbr\n"), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/modules-load.d/bbr.conf: %v\n", err)
 	}
 
@@ -630,10 +664,12 @@ net.ipv4.tcp_keepalive_probes = 3
 		return
 	}
 	if err := os.WriteFile("/etc/sysctl.d/99-bbr.conf", []byte(sysctlSettings), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-bbr.conf: %v\n", err)
 		return
 	}
 	if err := run("sysctl", "-p", "/etc/sysctl.d/99-bbr.conf"); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ sysctl -p /etc/sysctl.d/99-bbr.conf failed; BBR may not be supported on this kernel: %v\n", err)
 	}
 	if avail, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control"); err == nil {
@@ -645,19 +681,23 @@ net.ipv4.tcp_keepalive_probes = 3
 
 func installFail2Ban(sshPort string) {
 	if err := aptInstall("fail2ban", "python3-systemd"); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to install fail2ban: %v\n", err)
 		return
 	}
 	if err := os.MkdirAll("/etc/fail2ban/jail.d", 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to create /etc/fail2ban/jail.d: %v\n", err)
 		return
 	}
 	jailConfig := fmt.Sprintf("[sshd]\nenabled = true\nbackend = systemd\nport = %s\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n", sshPort)
 	if err := os.WriteFile("/etc/fail2ban/jail.d/sshd.local", []byte(jailConfig), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/fail2ban/jail.d/sshd.local: %v\n", err)
 		return
 	}
 	if err := enableAndRestartService("fail2ban"); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to enable/restart fail2ban: %v\n", err)
 	}
 }
@@ -673,31 +713,38 @@ func syncFail2BanSSHPort(sshPort string) {
 		return
 	}
 	if err := os.WriteFile(jailPath, []byte(updated), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to update SSH port in %s: %v\n", jailPath, err)
 		return
 	}
 	if isServiceActive("fail2ban") {
-		_ = run("systemctl", "restart", "fail2ban")
+		if err := run("systemctl", "restart", "fail2ban"); err != nil {
+			operationWarnings = true
+		}
 	}
 }
 
 func setupDNS() {
 	if err := exec.Command("systemctl", "cat", "systemd-resolved.service").Run(); err != nil {
 		if err := aptInstall("systemd-resolved"); err != nil {
+			operationWarnings = true
 			log.Printf("⚠️ Failed to install systemd-resolved: %v\n", err)
 			return
 		}
 	}
 	config := "[Resolve]\nDNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844\nFallbackDNS=1.0.0.1 8.8.4.4\nDNSStubListener=yes\n"
 	if err := os.MkdirAll("/etc/systemd/resolved.conf.d", 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to create /etc/systemd/resolved.conf.d: %v\n", err)
 		return
 	}
 	if err := os.WriteFile("/etc/systemd/resolved.conf.d/dns.conf", []byte(config), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/systemd/resolved.conf.d/dns.conf: %v\n", err)
 		return
 	}
 	if err := enableAndRestartService("systemd-resolved"); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to enable/restart systemd-resolved: %v\n", err)
 		return
 	}
@@ -708,11 +755,22 @@ func setupDNS() {
 			targetResolv = "/run/systemd/resolve/resolv.conf"
 		} else {
 			log.Println("⚠️ systemd-resolved stub-resolv.conf not found, leaving /etc/resolv.conf unchanged")
+			operationWarnings = true
 			return
 		}
 	}
 	if linkDest, err := os.Readlink("/etc/resolv.conf"); err == nil && linkDest == targetResolv {
 		return
+	}
+	if _, err := os.Lstat("/etc/resolv.conf.bak"); os.IsNotExist(err) {
+		if fi, statErr := os.Lstat("/etc/resolv.conf"); statErr == nil && fi.Mode().IsRegular() {
+			if data, readErr := os.ReadFile("/etc/resolv.conf"); readErr == nil {
+				if writeErr := os.WriteFile("/etc/resolv.conf.bak", data, 0644); writeErr != nil {
+					log.Printf("⚠️ Failed to back up /etc/resolv.conf: %v\n", writeErr)
+					return
+				}
+			}
+		}
 	}
 	if fi, err := os.Lstat("/etc/resolv.conf"); err == nil && fi.Mode().IsRegular() {
 		_ = exec.Command("chattr", "-i", "/etc/resolv.conf").Run()

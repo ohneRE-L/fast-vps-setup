@@ -20,8 +20,16 @@ func installBasicUtilities() {
 		operationWarnings = true
 	}
 	optional := []string{"htop", "iftop", "iotop", "net-tools", "dnsutils"}
-	if err := aptInstall(optional...); err != nil {
-		operationWarnings = true
+	batchArgs := append([]string{
+		"-o", "DPkg::Lock::Timeout=60",
+		"install", "-y",
+		"-o", "Dpkg::Options::=--force-confdef",
+		"-o", "Dpkg::Options::=--force-confold",
+	}, optional...)
+	cmd := exec.Command("apt-get", batchArgs...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
 		for _, pkg := range optional {
 			_ = aptInstall(pkg)
 		}
@@ -322,13 +330,19 @@ func tuneConntrack() {
 	}
 	hashsize := parseOptimalConntrackHashsize(targetMax, curBuckets)
 
-	_ = os.MkdirAll("/etc/modules-load.d", 0755)
-	if err := os.WriteFile("/etc/modules-load.d/conntrack.conf", []byte("nf_conntrack\n"), 0644); err != nil {
+	if err := os.MkdirAll("/etc/modules-load.d", 0755); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to create /etc/modules-load.d: %v\n", err)
+	} else if err := os.WriteFile("/etc/modules-load.d/conntrack.conf", []byte("nf_conntrack\n"), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/modules-load.d/conntrack.conf: %v\n", err)
 	}
 
-	_ = os.MkdirAll("/etc/modprobe.d", 0755)
-	if err := os.WriteFile("/etc/modprobe.d/conntrack.conf", []byte(fmt.Sprintf("options nf_conntrack hashsize=%d\n", hashsize)), 0644); err != nil {
+	if err := os.MkdirAll("/etc/modprobe.d", 0755); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to create /etc/modprobe.d: %v\n", err)
+	} else if err := os.WriteFile("/etc/modprobe.d/conntrack.conf", []byte(fmt.Sprintf("options nf_conntrack hashsize=%d\n", hashsize)), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/modprobe.d/conntrack.conf: %v\n", err)
 	}
 
@@ -341,8 +355,13 @@ net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
 net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 `, targetMax)
 
-	_ = os.MkdirAll("/etc/sysctl.d", 0755)
+	if err := os.MkdirAll("/etc/sysctl.d", 0755); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to create /etc/sysctl.d: %v\n", err)
+		return
+	}
 	if err := os.WriteFile("/etc/sysctl.d/99-conntrack.conf", []byte(conntrackCfg), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/sysctl.d/99-conntrack.conf: %v\n", err)
 		return
 	}
@@ -536,7 +555,10 @@ fi
 		return
 	}
 
-	if err := os.MkdirAll("/etc/cron.d", 0755); err == nil {
+	if err := os.MkdirAll("/etc/cron.d", 0755); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to create /etc/cron.d: %v\n", err)
+	} else {
 		cronJob := "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n* * * * * root flock -n /run/warp-watchdog.lock /usr/local/bin/warp-watchdog.sh >/dev/null 2>&1\n"
 		if err := os.WriteFile("/etc/cron.d/warp-watchdog", []byte(cronJob), 0644); err != nil {
 			operationWarnings = true
@@ -544,7 +566,10 @@ fi
 		}
 	}
 
-	if err := os.MkdirAll("/etc/logrotate.d", 0755); err == nil {
+	if err := os.MkdirAll("/etc/logrotate.d", 0755); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to create /etc/logrotate.d: %v\n", err)
+	} else {
 		logrotateCfg := "/var/log/warp-watchdog.log {\n    weekly\n    rotate 4\n    compress\n    missingok\n    notifempty\n}\n"
 		if err := os.WriteFile("/etc/logrotate.d/warp-watchdog", []byte(logrotateCfg), 0644); err != nil {
 			operationWarnings = true
@@ -607,11 +632,13 @@ func getOptimalTCPBufferMax() int {
 
 func configureJournald() {
 	if err := os.MkdirAll("/etc/systemd/journald.conf.d", 0755); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to create /etc/systemd/journald.conf.d: %v\n", err)
 		return
 	}
 	cfg := "[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=7day\n"
 	if err := os.WriteFile("/etc/systemd/journald.conf.d/99-fast-vps.conf", []byte(cfg), 0644); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to write /etc/systemd/journald.conf.d/99-fast-vps.conf: %v\n", err)
 		return
 	}
@@ -764,11 +791,16 @@ func setupDNS() {
 	}
 	if _, err := os.Lstat("/etc/resolv.conf.bak"); os.IsNotExist(err) {
 		if fi, statErr := os.Lstat("/etc/resolv.conf"); statErr == nil && fi.Mode().IsRegular() {
-			if data, readErr := os.ReadFile("/etc/resolv.conf"); readErr == nil {
-				if writeErr := os.WriteFile("/etc/resolv.conf.bak", data, 0644); writeErr != nil {
-					log.Printf("⚠️ Failed to back up /etc/resolv.conf: %v\n", writeErr)
-					return
-				}
+			data, readErr := os.ReadFile("/etc/resolv.conf")
+			if readErr != nil {
+				operationWarnings = true
+				log.Printf("⚠️ Failed to read /etc/resolv.conf for backup: %v\n", readErr)
+				return
+			}
+			if writeErr := os.WriteFile("/etc/resolv.conf.bak", data, 0644); writeErr != nil {
+				operationWarnings = true
+				log.Printf("⚠️ Failed to back up /etc/resolv.conf: %v\n", writeErr)
+				return
 			}
 		}
 	}
@@ -779,11 +811,13 @@ func setupDNS() {
 	tmpLink := "/etc/resolv.conf.fast-vps-tmp"
 	_ = os.Remove(tmpLink)
 	if err := os.Symlink(targetResolv, tmpLink); err != nil {
+		operationWarnings = true
 		log.Printf("⚠️ Failed to create temp symlink for /etc/resolv.conf: %v\n", err)
 		return
 	}
 	if err := os.Rename(tmpLink, "/etc/resolv.conf"); err != nil {
 		_ = os.Remove(tmpLink)
+		operationWarnings = true
 		log.Printf("⚠️ Failed to update /etc/resolv.conf symlink: %v\n", err)
 	}
 }

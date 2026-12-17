@@ -26,6 +26,7 @@ func installBasicUtilities() {
 		"-o", "Dpkg::Options::=--force-confdef",
 		"-o", "Dpkg::Options::=--force-confold",
 	}, optional...)
+	_ = os.Setenv("DEBIAN_FRONTEND", "noninteractive")
 	cmd := exec.Command("apt-get", batchArgs...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -346,7 +347,10 @@ func tuneConntrack() {
 		log.Printf("⚠️ Failed to write /etc/modprobe.d/conntrack.conf: %v\n", err)
 	}
 
-	_ = os.WriteFile("/sys/module/nf_conntrack/parameters/hashsize", []byte(strconv.Itoa(hashsize)+"\n"), 0644)
+	if err := os.WriteFile("/sys/module/nf_conntrack/parameters/hashsize", []byte(strconv.Itoa(hashsize)+"\n"), 0644); err != nil {
+		operationWarnings = true
+		log.Printf("⚠️ Failed to apply conntrack hashsize: %v\n", err)
+	}
 
 	conntrackCfg := fmt.Sprintf(`# Stateful firewall conntrack optimizations
 net.netfilter.nf_conntrack_max = %d

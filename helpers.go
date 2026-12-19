@@ -318,18 +318,32 @@ func parseSSHPortFromConfig(cfg string) string {
 	return ""
 }
 
-func validateSSHPortAuthentication(before, after string, root bool) error {
-	settings := func(dump string) map[string][]string {
-		values := make(map[string][]string)
-		for _, line := range strings.Split(dump, "\n") {
-			name, value, ok := strings.Cut(strings.TrimSpace(line), " ")
-			if ok {
-				values[name] = append(values[name], strings.TrimSpace(value))
-			}
+func sshPolicySettings(dump string) map[string][]string {
+	values := make(map[string][]string)
+	for _, line := range strings.Split(dump, "\n") {
+		name, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if ok {
+			values[name] = append(values[name], strings.TrimSpace(value))
 		}
-		return values
 	}
-	old, next := settings(before), settings(after)
+	return values
+}
+
+func validateSSHSessionPolicy(settings map[string][]string) error {
+	if slices.Contains(settings["refuseconnection"], "yes") {
+		return fmt.Errorf("RefuseConnection blocks SSH connections")
+	}
+	if slices.Contains(settings["maxsessions"], "0") {
+		return fmt.Errorf("MaxSessions disables SSH login sessions")
+	}
+	return nil
+}
+
+func validateSSHPortAuthentication(before, after string, root bool) error {
+	old, next := sshPolicySettings(before), sshPolicySettings(after)
+	if err := validateSSHSessionPolicy(next); err != nil {
+		return err
+	}
 	// Without the client's credentials, preserve the effective login policy
 	// of the old port instead of guessing which authentication method it uses.
 	for _, name := range []string{
@@ -341,7 +355,8 @@ func validateSSHPortAuthentication(before, after string, root bool) error {
 		"trustedusercakeys", "authorizedprincipalsfile", "authorizedprincipalscommand",
 		"authorizedprincipalscommanduser", "pubkeyauthoptions", "strictmodes",
 		"hostbasedauthentication", "gssapiauthentication", "kerberosauthentication",
-		"forcecommand", "chrootdirectory", "usepam",
+		"forcecommand", "chrootdirectory", "usepam", "pamservicename",
+		"refuseconnection", "maxsessions", "maxauthtries", "permittty",
 	} {
 		if !slices.Equal(old[name], next[name]) {
 			return fmt.Errorf("%s differs between the old and new SSH ports", name)
@@ -365,6 +380,9 @@ func validateSSHPortAuthentication(before, after string, root bool) error {
 func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
 	if strings.TrimSpace(sshdTOutput) == "" {
 		return fmt.Errorf("empty sshd -T output")
+	}
+	if err := validateSSHSessionPolicy(sshPolicySettings(sshdTOutput)); err != nil {
+		return err
 	}
 	mPub := rePubkeyAuthEffective.FindStringSubmatch(sshdTOutput)
 	if len(mPub) < 2 || !strings.EqualFold(mPub[1], "yes") {

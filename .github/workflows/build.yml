@@ -134,6 +134,23 @@ jobs:
           grep -F 'forcecommand differs' "$RUNNER_TEMP/force-command.log"
           sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
 
+          for policy in 'RefuseConnection yes' 'MaxSessions 0'; do
+            directive=$(cut -d' ' -f1 <<< "$policy")
+            test_config=/etc/ssh/sshd_config.d/01-test-session-policy.conf
+            printf '\nMatch LocalPort 2222\n    %s\n' "$policy" | sudo tee "$test_config"
+            for selection in 1 1,2; do
+              rc=0
+              printf '2\n%s\n2222\n%s\n' "$selection" "$REJECTED_KEY" |
+                sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/session-policy.log" 2>&1 || rc=$?
+              cat "$RUNNER_TEMP/session-policy.log"
+              test "$rc" = 1
+              grep -F "port 2222: $directive" "$RUNNER_TEMP/session-policy.log"
+              grep -Fx '📡 SSH Port: 22' "$RUNNER_TEMP/session-policy.log"
+              test -z "$(sudo ss -H -tln '( sport = :2222 )')"
+            done
+            sudo rm "$test_config"
+          done
+
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
           printf '\nMatch Address 192.0.2.40 LocalPort 2222\n    PubkeyAuthentication no\n    PasswordAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
           rc=0

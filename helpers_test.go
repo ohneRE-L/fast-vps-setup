@@ -538,6 +538,55 @@ func TestSSHPortAuthentication(t *testing.T) {
 	}
 }
 
+func TestSSHSessionPolicyRejectsBlockedSessions(t *testing.T) {
+	baseline := "pubkeyauthentication yes\npasswordauthentication no\n"
+	for _, test := range []struct {
+		name, directive string
+	}{
+		{"RefuseConnection", "refuseconnection yes\n"},
+		{"MaxSessions", "maxsessions 0\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blocked := baseline + test.directive
+			for _, before := range []string{baseline, blocked} {
+				if err := validateSSHPortAuthentication(before, blocked, false); err == nil || !strings.Contains(err.Error(), test.name) {
+					t.Fatalf("port change accepted blocked sessions: %v", err)
+				}
+			}
+			if err := validateEffectiveSSHDKeyAuth(blocked, true); err == nil || !strings.Contains(err.Error(), test.name) {
+				t.Fatalf("key setup accepted blocked sessions: %v", err)
+			}
+		})
+	}
+}
+
+func TestSSHPortAuthenticationPreservesSessionSettings(t *testing.T) {
+	for _, test := range []struct {
+		name, old, next string
+	}{
+		{"maxsessions", "10", "1"},
+		{"maxauthtries", "6", "2"},
+		{"permittty", "yes", "no"},
+		{"pamservicename", "sshd", "sshd-alt"},
+		{"refuseconnection", "no", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := "pubkeyauthentication yes\npasswordauthentication yes\n"
+			before := base + test.name + " " + test.old + "\n"
+			after := base
+			if test.next != "" {
+				after += test.name + " " + test.next + "\n"
+			}
+			if err := validateSSHPortAuthentication(before, before, false); err != nil {
+				t.Fatalf("unchanged policy rejected: %v", err)
+			}
+			if err := validateSSHPortAuthentication(before, after, false); err == nil || !strings.Contains(err.Error(), test.name) {
+				t.Fatalf("changed policy accepted: %v", err)
+			}
+		})
+	}
+}
+
 func TestSSHPortAuthenticationPreservesRepeatedRules(t *testing.T) {
 	base := "pubkeyauthentication yes\npasswordauthentication yes\n"
 	for _, name := range []string{"denyusers", "allowusers", "denygroups", "allowgroups"} {

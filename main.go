@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -14,14 +15,70 @@ import (
 )
 
 var aptUpdated bool
-var operationWarnings bool
+
+type stepStatus int
+
+const (
+	stepOK stepStatus = iota
+	stepSkipped
+	stepWarning
+	stepFailed
+)
+
+type stepResult struct {
+	label  string
+	status stepStatus
+}
+
+// CLI operations run sequentially. Keep the highest severity for each step.
+var results []stepResult
+
+func beginStep(label string) {
+	results = append(results, stepResult{label: label})
+}
+
+func markStep(status stepStatus) {
+	if len(results) == 0 {
+		return
+	}
+	current := &results[len(results)-1]
+	if status > current.status {
+		current.status = status
+	}
+}
+
+func warnStep() { markStep(stepWarning) }
+func failStep() { markStep(stepFailed) }
+
+func printResults() int {
+	worst := stepOK
+	for _, result := range results {
+		worst = max(worst, result.status)
+	}
+	exitCode := 0
+	switch worst {
+	case stepFailed:
+		fmt.Println(T.CompletedWithErrors)
+		exitCode = 1
+	case stepWarning:
+		fmt.Println(T.CompletedWithWarnings)
+		exitCode = 2
+	default:
+		fmt.Println(T.Success)
+	}
+	icons := [...]string{"✅", "⏭", "⚠️", "❌"}
+	for _, result := range results {
+		fmt.Println(icons[result.status], result.label)
+	}
+	return exitCode
+}
 
 func run(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		operationWarnings = true
+		warnStep()
 		log.Printf("⚠️ Command '%s %s' failed: %v\n", name, strings.Join(args, " "), err)
 		return err
 	}
@@ -57,14 +114,18 @@ func aptInstall(pkgs ...string) error {
 
 func aptDistUpgrade() {
 	if err := aptUpdate(); err != nil {
+		failStep()
 		return
 	}
-	_ = run("apt-get",
+	if err := run("apt-get",
 		"-o", "DPkg::Lock::Timeout=60",
 		"dist-upgrade", "-y",
 		"-o", "Dpkg::Options::=--force-confdef",
 		"-o", "Dpkg::Options::=--force-confold",
-	)
+	); err != nil {
+		failStep()
+		return
+	}
 	_ = run("apt-get", "-o", "DPkg::Lock::Timeout=60", "autoremove", "-y")
 }
 
@@ -217,7 +278,21 @@ func main() {
 	}
 
 	var secretPath, adminUser, adminPass string
+	publicPanel := false
 	if install3xUI {
+		for {
+			fmt.Print(T.PanelAccess)
+			choice, err := readLine(reader)
+			if err != nil && err != io.EOF {
+				fmt.Println(T.ExitMsg)
+				return
+			}
+			choice = strings.TrimSpace(choice)
+			if choice == "" || choice == "1" || choice == "2" {
+				publicPanel = choice == "2"
+				break
+			}
+		}
 		var err error
 		secretPath, err = generateRandomString(12)
 		if err != nil {
@@ -234,38 +309,45 @@ func main() {
 	}
 
 	if setupSwapChoice {
+		beginStep(T.MenuOptions[11])
 		fmt.Println("\n" + T.InstallingSwap)
 		setupSwap()
 	}
 
 	if updateSystemChoice {
+		beginStep(T.MenuOptions[10])
 		fmt.Println("\n" + T.SystemUpdate)
 		aptDistUpgrade()
-		fmt.Println("\n" + T.InstallingTools)
-		installBasicUtilities()
-	} else if configureUFWChoice || installFail2BanChoice || setupDNSChoice || install3xUI || installTelemtChoice {
-		ensureAptUpdated()
+	}
+	if updateSystemChoice || configureUFWChoice || installFail2BanChoice || setupDNSChoice || install3xUI || installTelemtChoice {
+		beginStep(T.ToolsLabel)
+		if !updateSystemChoice {
+			ensureAptUpdated()
+		}
 		fmt.Println("\n" + T.InstallingTools)
 		installBasicUtilities()
 	}
 
+	has3xUI := fileExists("/usr/local/x-ui/x-ui")
+	hasTelemt := fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
 	if enableBBRChoice || install3xUI || installTelemtChoice {
+		beginStep("nofile")
 		fmt.Println("\n" + T.Ulimits)
-		for3xUI := install3xUI || fileExists("/usr/local/x-ui/x-ui")
-		forTelemt := installTelemtChoice || fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
-		setUlimits(for3xUI, forTelemt)
+		setUlimits(install3xUI || has3xUI, installTelemtChoice || hasTelemt)
 	}
 
 	if enableBBRChoice {
+		beginStep(T.MenuOptions[6])
 		fmt.Println("\n" + T.InstallingBBR)
 		enableBBR()
 	}
 
 	portChanged := false
 	if changeSSHPortChoice {
+		beginStep(T.MenuOptions[0])
 		fmt.Println("\n" + T.SSHChange + sshPort)
 		if err := applySSHPort(sshPort, initialSSHPort); err != nil {
-			operationWarnings = true
+			failStep()
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
 			sshPort = getCurrentSSHPort()
 		} else {
@@ -274,110 +356,126 @@ func main() {
 	}
 
 	if disableSSHSocketChoice {
+		beginStep(T.MenuOptions[9])
 		fmt.Println("\n" + T.DisablingSocket)
 		disableSSHSocket()
 		sshPort = getCurrentSSHPort()
 	}
 
 	if setupSSHKeyChoice {
+		beginStep(T.MenuOptions[1])
 		fmt.Println("\n" + T.InstallingSSHKey)
-		setupSSHKey(sshKey)
+		setupSSHKey(sshKey, sshPort)
 	}
 
 	if setupDNSChoice {
+		beginStep(T.MenuOptions[8])
 		fmt.Println("\n" + T.InstallingDNS)
 		setupDNS()
 	}
 
 	if configureUFWChoice {
+		beginStep(T.MenuOptions[2])
 		fmt.Println("\n" + T.UFWSetup)
 		stalePort := ""
 		if portChanged {
 			stalePort = initialSSHPort
 		}
-		has3xUI := install3xUI || fileExists("/usr/local/x-ui/x-ui")
-		hasTelemt := installTelemtChoice || fileExists("/usr/local/bin/telemt") || fileExists("/usr/bin/telemt") || fileExists("/etc/systemd/system/telemt.service")
-		if !configureUFW(sshPort, stalePort, has3xUI, hasTelemt) {
-			operationWarnings = true
+		if !configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt) {
+			failStep()
 		}
 	}
 
 	if install3xUI || installTelemtChoice {
-		_ = exec.Command("systemctl", "enable", "--now", "systemd-timesyncd").Run()
+		beginStep("systemd-timesyncd")
+		_ = run("systemctl", "enable", "--now", "systemd-timesyncd")
 	}
 
 	if installFail2BanChoice {
+		beginStep(T.MenuOptions[7])
 		fmt.Println("\n" + T.InstallingF2B)
 		installFail2Ban(sshPort)
-	} else if portChanged {
+	} else if portChanged && fileExists("/etc/fail2ban/jail.d/sshd.local") {
+		beginStep("Fail2Ban SSH")
 		syncFail2BanSSHPort(sshPort)
 	}
 
-	xuiDownloadOK := false
+	xuiConfiguredOK := false
+	credentialsSaved := false
 	if install3xUI {
+		beginStep(T.MenuOptions[3])
 		fmt.Println("\n" + T.Installing3x)
-		if err := install3xUIOfficial(); err != nil {
-			operationWarnings = true
-			log.Printf("❌ 3x-ui installation failed: %v\n", err)
+		var err error
+		credentialsSaved, err = setupPanel(adminUser, adminPass, secretPath, publicPanel)
+		if err != nil {
+			failStep()
+			log.Printf("❌ 3x-ui setup failed: %v\n", err)
 		} else {
-			xuiDownloadOK = true
+			xuiConfiguredOK = true
+			if configureUFWChoice && publicPanel {
+				_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
+			}
 		}
 	}
 
 	if installTelemtChoice {
+		beginStep(T.MenuOptions[4])
 		fmt.Println("\n" + T.InstallingTelemt)
 		if err := installTelemt(); err != nil {
-			operationWarnings = true
+			failStep()
 			log.Printf("❌ telemt installation failed: %v\n", err)
 		}
 	}
 
-	xuiConfiguredOK := false
-	if install3xUI && xuiDownloadOK {
-		fmt.Println("\n" + T.Finalizing)
-		if err := finalConfig(adminUser, adminPass, secretPath); err != nil {
-			operationWarnings = true
-			log.Printf("❌ 3x-ui configuration failed: %v\n", err)
-		} else {
-			xuiConfiguredOK = true
-		}
-	}
-
 	if installWarpWatchdogChoice {
+		beginStep(T.MenuOptions[5])
 		fmt.Println("\n" + T.InstallingWarp)
 		setupWarpWatchdog()
 	}
 
 	if configureUFWChoice || enableBBRChoice || install3xUI || installTelemtChoice {
+		beginStep("Conntrack")
 		tuneConntrack()
 	}
 
 	if configureUFWChoice || enableBBRChoice || install3xUI || installTelemtChoice || installFail2BanChoice || installWarpWatchdogChoice {
+		beginStep("Journald")
 		configureJournald()
 	}
 
 	fmt.Println("\n" + strings.Repeat("=", 50))
-	if operationWarnings {
-		fmt.Println(T.CompletedWithWarnings)
-	} else {
-		fmt.Println(T.Success)
-	}
+	exitCode := printResults()
 	fmt.Println(strings.Repeat("=", 50))
 	if xuiConfiguredOK {
 		ip := getIP()
-		fmt.Printf("%s: %s\n", T.URL, formatPanelURL(ip, secretPath))
+		if publicPanel {
+			fmt.Printf("%s: %s\n", T.URL, formatPanelURL(ip, secretPath))
+			fmt.Println(T.PanelSecurityNotice)
+		} else {
+			login := os.Getenv("SUDO_USER")
+			if login == "" {
+				login = "root"
+			}
+			fmt.Printf("ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p %s %s@%s\n", sshPort, login, ip)
+			fmt.Printf("%s: http://127.0.0.1:8080/%s/\n", T.URL, secretPath)
+		}
+	}
+	if credentialsSaved {
+		if !xuiConfiguredOK {
+			fmt.Println(T.PanelUnverified)
+		}
 		fmt.Printf("%s:  %s\n", T.Login, adminUser)
 		fmt.Printf("%s: %s\n", T.Password, adminPass)
 		fmt.Println(strings.Repeat("-", 50))
 	}
 	fmt.Printf("%s: %s\n", T.SSHPort, sshPort)
 	fmt.Println(strings.Repeat("=", 50))
-	if xuiConfiguredOK {
+	if xuiConfiguredOK && fileExists("/usr/bin/x-ui") {
 		fmt.Println(T.XUICommand)
-		fmt.Println(T.PanelSecurityNotice)
 	}
 
 	if updateSystemChoice || enableBBRChoice {
 		fmt.Println("\n" + T.RebootNotice)
 	}
+	os.Exit(exitCode)
 }

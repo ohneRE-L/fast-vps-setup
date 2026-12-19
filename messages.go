@@ -21,6 +21,10 @@ type Messages struct {
 	Finalizing            string
 	Success               string
 	CompletedWithWarnings string
+	CompletedWithErrors   string
+	ToolsLabel            string
+	PanelAccess           string
+	PanelUnverified       string
 	URL                   string
 	Login                 string
 	Password              string
@@ -44,6 +48,10 @@ type Messages struct {
 }
 
 var ruMsgs = Messages{
+	CompletedWithErrors:   "❌ Некоторые операции завершились с ошибкой. Проверьте журнал выше.",
+	ToolsLabel:            "Базовые утилиты",
+	PanelAccess:           "Доступ к 3x-ui (1 — SSH-туннель, 2 — публичный HTTP без шифрования) [1]: ",
+	PanelUnverified:       "⚠️ Панель сообщила о сохранении учётных данных. Проверьте настройки и запуск через x-ui.",
 	LangSelect:            "👉 Выберите язык / Select language (1: RU, 2: EN): ",
 	SSHPortPrompt:         "👉 Введите новый порт для SSH (например, 9049): ",
 	SSHPortEmpty:          "Порт не может быть пустым",
@@ -95,11 +103,15 @@ var ruMsgs = Messages{
 	DisablingSocket:     ">>> ⚙️ Отключение SSH Socket и запуск классического SSH Service...",
 	RebootNotice:        "⚠️ Рекомендуется перезагрузить сервер (команда 'reboot') для применения изменений ядра и BBR.",
 	InvalidSelection:    "Некорректный выбор. Введите номера из меню (например, 1-4,7), 'all' или 0 для выхода.",
-	SSHPortApplyFailed:  "Не удалось применить новый порт SSH, используется текущий порт",
-	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 3:127.0.0.1:3 root@<IP>).",
+	SSHPortApplyFailed:  "Не удалось применить новый порт SSH",
+	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>).",
 }
 
 var enMsgs = Messages{
+	CompletedWithErrors:   "❌ Some operations failed. Check the log above.",
+	ToolsLabel:            "Essential utilities",
+	PanelAccess:           "3x-ui access (1 — SSH tunnel, 2 — public unencrypted HTTP) [1]: ",
+	PanelUnverified:       "⚠️ The panel reported saving credentials. Check settings and service status with x-ui.",
 	LangSelect:            "👉 Выберите язык / Select language (1: RU, 2: EN): ",
 	SSHPortPrompt:         "👉 Enter new SSH port (e.g., 9049): ",
 	SSHPortEmpty:          "Port cannot be empty",
@@ -151,8 +163,8 @@ var enMsgs = Messages{
 	DisablingSocket:     ">>> ⚙️ Disabling SSH Socket and starting classic SSH Service...",
 	RebootNotice:        "⚠️ It is recommended to reboot the server ('reboot' command) to apply kernel and BBR changes.",
 	InvalidSelection:    "Invalid selection. Enter menu numbers (e.g., 1-4,7), 'all', or 0 to exit.",
-	SSHPortApplyFailed:  "Failed to apply new SSH port, keeping current port",
-	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 3:127.0.0.1:3 root@<IP>) to protect credentials.",
+	SSHPortApplyFailed:  "Failed to apply new SSH port",
+	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>) to protect credentials.",
 }
 
 var T = ruMsgs

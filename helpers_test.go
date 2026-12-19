@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/elliptic"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -83,7 +84,9 @@ func TestFileRollback(t *testing.T) {
 		t.Fatal("expected error when calling fileRollback.WriteFile on a directory")
 	}
 
-	rb.Rollback()
+	if err := rb.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 
 	gotExisting, err := os.ReadFile(existing)
 	if err != nil || string(gotExisting) != "Port 22\n" {
@@ -382,7 +385,10 @@ func TestParseAllSSHPortsFromConfig(t *testing.T) {
 
 func TestValidateEffectiveSSHDKeyAuth(t *testing.T) {
 	validDump := "pubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin prohibit-password\n"
-	if err := validateEffectiveSSHDKeyAuth(validDump, false); err != nil {
+	if err := validateEffectiveSSHDKeyAuth(validDump+"authenticationmethods publickey,publickey\n", false); err == nil {
+		t.Fatal("two distinct keys cannot be satisfied by one new key")
+	}
+	if err := validateEffectiveSSHDKeyAuth(validDump+"authenticationmethods publickey\n", false); err != nil {
 		t.Fatalf("expected valid root prohibit-password config, got %v", err)
 	}
 	if err := validateEffectiveSSHDKeyAuth("", false); err == nil {
@@ -513,25 +519,28 @@ func TestValidateEffectiveSSHDKeyFile(t *testing.T) {
 }
 
 func TestIsValidSSHPublicKey(t *testing.T) {
-	validEd25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "user@host", encodeSSHWireFields(make([]byte, 32)))
-	validRSA := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, append([]byte{0x01}, make([]byte, 127)...)))
-	validRSALeadingZero := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{0x01, 0x00, 0x01}, append([]byte{0x00, 0x80}, make([]byte, 127)...)))
-	ecdsaPoint := func(coordLen int) []byte {
-		p := make([]byte, 1+2*coordLen)
-		p[0] = 0x04
-		return p
+	const validEd25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFrF7UYEHWaEuRCBHasSmSLUQUP/4k0dm8gRJqSO/Ik user@host"
+	const validRSA = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCjz2PKvwmV0b3Y/3S9VekTh/kJ70zuczEc+9+PrpZLmOyMiW7hGEK1pS6z6/ErJXZ7EUDNdAUy/6Oz0usDkMMTyzraNqKRjueeczAyPLY98MaE26tcZcf4y261cMNx9cD33mIaCCtvLU0J7zaQDEuKp/0+7m27JGYWwb14z06leUdpvUWLZo/eoEIf0gFFLNCHSU4j5LlFtFLY2y8+0wjYdDXkwDjScYt/O8dBsSIriV73VtUq3CMRMuVZIzkAlbzZNeIExF8ASP7UoqMOS3TSE3BnslU3rna4Nz0B0MYsDp0zRKovh6x351xbE19CSewCmnzBdNFDuwuFEMX+zwa1"
+	edKey, err := base64.StdEncoding.DecodeString(strings.Fields(validEd25519)[1])
+	if err != nil {
+		t.Fatal(err)
 	}
-	ecdsaCompressed := func(coordLen int) []byte {
-		p := make([]byte, 1+coordLen)
-		p[0] = 0x02
-		return p
+	_, edBody, _ := readSSHWireBytes(edKey)
+	edPublic, _, _ := readSSHWireBytes(edBody)
+	ecdsaPoint := func(curve elliptic.Curve) []byte {
+		params := curve.Params()
+		return elliptic.Marshal(curve, params.Gx, params.Gy)
 	}
-	validP256 := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32)))
-	validP256Compressed := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), ecdsaCompressed(32)))
-	validP384 := makeWireSSHKey("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(48)))
-	validP521 := makeWireSSHKey("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "", encodeSSHWireFields([]byte("nistp521"), ecdsaPoint(66)))
-	validSK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "yubikey", encodeSSHWireFields(make([]byte, 32), []byte("ssh:")))
-	validSKECDSA := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "yubikey", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32), []byte("ssh:")))
+	params := elliptic.P256().Params()
+	compressed := elliptic.MarshalCompressed(elliptic.P256(), params.Gx, params.Gy)
+	zeroPoint := append([]byte{4}, make([]byte, 64)...)
+	invalidP256 := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), zeroPoint))
+	validP256 := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(elliptic.P256())))
+	validP256Compressed := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), compressed))
+	validP384 := makeWireSSHKey("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(elliptic.P384())))
+	validP521 := makeWireSSHKey("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "", encodeSSHWireFields([]byte("nistp521"), ecdsaPoint(elliptic.P521())))
+	validSK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "yubikey", encodeSSHWireFields(edPublic, []byte("ssh:")))
+	validSKECDSA := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "yubikey", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(elliptic.P256()), []byte("ssh:")))
 
 	mismatchedWire := makeWireSSHKey("ssh-rsa", "ssh-ed25519", "user@host", encodeSSHWireFields(make([]byte, 32)))
 	noPayloadWire := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", nil)
@@ -547,13 +556,13 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 
 	truncP256Short := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), make([]byte, 32)))
 	badP256Prefix := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp256"), append([]byte{0x05}, make([]byte, 64)...)))
-	mismatchP256Curve := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(32)))
+	mismatchP256Curve := makeWireSSHKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "", encodeSSHWireFields([]byte("nistp384"), ecdsaPoint(elliptic.P256())))
 
 	truncSKNoApp := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 32)))
 	emptySKApp := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 32), nil))
 	trailingSKBytes := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", append(encodeSSHWireFields(make([]byte, 32), []byte("ssh:")), 0, 0, 0, 0, 0))
 	truncSKShortPK := makeWireSSHKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", "", encodeSSHWireFields(make([]byte, 31), []byte("ssh:")))
-	truncSKECDSANoApp := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(32)))
+	truncSKECDSANoApp := makeWireSSHKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "", encodeSSHWireFields([]byte("nistp256"), ecdsaPoint(elliptic.P256())))
 
 	overflowRaw := make([]byte, 4+len("ssh-ed25519")+8)
 	binary.BigEndian.PutUint32(overflowRaw[:4], 0x7fffffff)
@@ -570,9 +579,9 @@ func TestIsValidSSHPublicKey(t *testing.T) {
 		want bool
 	}{
 		{"valid ed25519", validEd25519, true},
-		{"valid rsa without comment", validRSA, true},
-		{"valid rsa with mpint leading zero", validRSALeadingZero, true},
+		{"valid rsa with mpint leading zero", validRSA, true},
 		{"valid ecdsa p256", validP256, true},
+		{"invalid ecdsa zero coordinates", invalidP256, false},
 		{"valid ecdsa p256 compressed", validP256Compressed, true},
 		{"valid ecdsa p384", validP384, true},
 		{"valid ecdsa p521", validP521, true},
@@ -1141,4 +1150,31 @@ func TestMessagesParity(t *testing.T) {
 	}
 	check("ruMsgs", ruMsgs)
 	check("enMsgs", enMsgs)
+}
+
+func TestRollbackReportsFailureAndContinues(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first")
+	blocked := filepath.Join(dir, "blocked")
+	var rb fileRollback
+	for _, path := range []string{first, blocked} {
+		if err := rb.WriteFile(path, []byte("config"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "keep"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.Rollback(); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("missing rollback error: %v", err)
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatalf("rollback stopped early: %v", err)
+	}
 }

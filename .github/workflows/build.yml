@@ -58,12 +58,37 @@ jobs:
           # Ensure ssh service or socket is active
           sudo systemctl restart ssh || sudo systemctl restart ssh.socket || true
 
+          # OpenSSH StrictModes requires a home directory writable only by its owner.
+          chmod go-w "$HOME"
+
           # Generate a test ED25519 key
           rm -f /tmp/test_key /tmp/test_key.pub
           TEST_KEY=$(ssh-keygen -q -N "" -t ed25519 -f /tmp/test_key && cat /tmp/test_key.pub)
 
-          # Run setup_server non-interactively (choice 2=English, menu 1,2=change port & ssh key, port 2222, test key)
-          printf "2\n1,2\n2222\n%s\n" "$TEST_KEY" | sudo ./setup_server
+          # A fixed ListenAddress must prevent a conflicting change before any restart.
+          echo 'ListenAddress 0.0.0.0:22' | sudo tee /etc/ssh/sshd_config.d/01-test-bind.conf
+          rc=0
+          printf "2\n1\n2222\n" | sudo ./setup_server || rc=$?
+          test "$rc" = 1
+          sudo sshd -T | grep -Fx 'port 22'
+          sudo rm /etc/ssh/sshd_config.d/01-test-bind.conf
+
+          # Match rules for the remote address must prevent disabling passwords.
+          printf '\nMatch Address 192.0.2.40 LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
+          rc=0
+          printf "2\n2\n%s\n" "$TEST_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 22" ./setup_server || rc=$?
+          test "$rc" = 1
+          sudo sshd -T | grep -Fx 'passwordauthentication yes'
+
+          # Simulate the original connection on port 22, then test the new port.
+          printf "2\n1,2\n2222\n%s\n" "$TEST_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server
+
+          # Authenticate as the actual sudo user with the newly installed key.
+          awk '{print "[127.0.0.1]:2222", $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$RUNNER_TEMP/known_hosts"
+          ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o HostKeyAlgorithms=ssh-ed25519 -o PreferredAuthentications=publickey \
+            -i /tmp/test_key -p 2222 "$(id -un)@127.0.0.1" true
 
           echo "=== SSHD -T CONFIGURATION ==="
           sudo sshd -T | grep -E "^(port|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|pubkeyauthentication) "

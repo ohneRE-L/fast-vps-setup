@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -111,16 +114,24 @@ func (r *fileRollback) Remove(path string) error {
 	return nil
 }
 
-func (r *fileRollback) Rollback() {
+func (r *fileRollback) Rollback() error {
+	var failures []error
 	for i := len(r.snaps) - 1; i >= 0; i-- {
 		s := r.snaps[i]
-		if s.existed {
-			_ = os.WriteFile(s.path, s.data, s.perm)
-			_ = os.Chmod(s.path, s.perm)
-		} else {
-			_ = os.Remove(s.path)
+		if !s.existed {
+			if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if err := os.WriteFile(s.path, s.data, s.perm); err != nil {
+			failures = append(failures, err)
+		}
+		if err := os.Chmod(s.path, s.perm); err != nil {
+			failures = append(failures, err)
 		}
 	}
+	return errors.Join(failures...)
 }
 
 func isSSHSocketActive(activeOut, enabledOut string) bool {
@@ -332,6 +343,15 @@ func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
 	}
 	if mChal := reChallengeRespEff.FindStringSubmatch(sshdTOutput); len(mChal) > 1 && strings.EqualFold(mChal[1], "yes") {
 		return fmt.Errorf("effective ChallengeResponseAuthentication is %q (expected no)", mChal[1])
+	}
+	for _, line := range strings.Split(sshdTOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "authenticationmethods") {
+			continue
+		}
+		if !slices.Contains(fields[1:], "any") && !slices.Contains(fields[1:], "publickey") {
+			return fmt.Errorf("AuthenticationMethods requires additional authentication")
+		}
 	}
 	if !hasSudoUser {
 		if m := rePermitRootEffective.FindStringSubmatch(sshdTOutput); len(m) > 1 {
@@ -583,14 +603,16 @@ func readSSHWireBytes(b []byte) ([]byte, []byte, bool) {
 	return b[4:end], b[end:], true
 }
 
-func isValidECDSAPoint(q []byte, coordLen int) bool {
-	if len(q) == 1+2*coordLen && q[0] == 0x04 {
-		return true
+func isValidECDSAPoint(q []byte, curve elliptic.Curve) bool {
+	if len(q) == 0 {
+		return false
 	}
-	if len(q) == 1+coordLen && (q[0] == 0x02 || q[0] == 0x03) {
-		return true
+	if q[0] == 2 || q[0] == 3 {
+		x, _ := elliptic.UnmarshalCompressed(curve, q)
+		return x != nil
 	}
-	return false
+	x, _ := elliptic.Unmarshal(curve, q)
+	return x != nil
 }
 
 func isValidSSHPublicKey(k string) bool {
@@ -634,37 +656,41 @@ func isValidSSHPublicKey(k string) bool {
 			return false
 		}
 		app, rem, ok := readSSHWireBytes(rest2)
-		return ok && len(app) > 0 && len(rem) == 0
+		return ok && len(app) > 0 && !bytes.ContainsRune(app, 0) && len(rem) == 0
 	case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
 		wantCurve := strings.TrimPrefix(keyType, "ecdsa-sha2-")
-		coordLen := map[string]int{"nistp256": 32, "nistp384": 48, "nistp521": 66}[wantCurve]
+		curves := map[string]elliptic.Curve{"nistp256": elliptic.P256(), "nistp384": elliptic.P384(), "nistp521": elliptic.P521()}
 		curve, rest2, ok := readSSHWireBytes(rest)
 		if !ok || string(curve) != wantCurve {
 			return false
 		}
 		q, rem, ok := readSSHWireBytes(rest2)
-		return ok && len(rem) == 0 && isValidECDSAPoint(q, coordLen)
+		return ok && len(rem) == 0 && isValidECDSAPoint(q, curves[wantCurve])
 	case "sk-ecdsa-sha2-nistp256@openssh.com":
 		curve, rest2, ok := readSSHWireBytes(rest)
 		if !ok || string(curve) != "nistp256" {
 			return false
 		}
 		q, rest3, ok := readSSHWireBytes(rest2)
-		if !ok || !isValidECDSAPoint(q, 32) {
+		if !ok || !isValidECDSAPoint(q, elliptic.P256()) {
 			return false
 		}
 		app, rem, ok := readSSHWireBytes(rest3)
-		return ok && len(app) > 0 && len(rem) == 0
+		return ok && len(app) > 0 && !bytes.ContainsRune(app, 0) && len(rem) == 0
 	case "ssh-rsa":
 		e, rest2, ok := readSSHWireBytes(rest)
-		if !ok || len(e) == 0 {
+		if !ok || len(e) == 0 || e[0]&0x80 != 0 || len(e) > 4 {
+			return false
+		}
+		exponent := new(big.Int).SetBytes(e).Uint64()
+		if exponent < 3 || exponent%2 == 0 {
 			return false
 		}
 		n, rem, ok := readSSHWireBytes(rest2)
-		if len(n) > 0 && n[0] == 0x00 {
-			n = n[1:]
+		if !ok || len(rem) != 0 || len(n) == 0 || n[0]&0x80 != 0 || n[len(n)-1]&1 == 0 {
+			return false
 		}
-		return ok && len(rem) == 0 && len(n) >= 128
+		return new(big.Int).SetBytes(n).BitLen() >= 1024
 	default:
 		return false
 	}

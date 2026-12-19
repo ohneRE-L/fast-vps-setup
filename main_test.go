@@ -3,8 +3,11 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -136,5 +139,172 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 	}
 	if err := writeAuthorizedKeyToHome(fifoHome, uid, gid, key); err == nil {
 		t.Fatal("expected error when authorized_keys is a FIFO named pipe")
+	}
+}
+
+func TestSSHConnectionSpec(t *testing.T) {
+	spec, err := sshConnectionSpec("admin", "2222", "2001:db8::1 50000 2001:db8::2 22")
+	if err != nil || spec != "user=admin,host=2001:db8::1,addr=2001:db8::1,laddr=2001:db8::2,lport=2222" {
+		t.Fatalf("unexpected connection spec %q: %v", spec, err)
+	}
+	for _, connection := range []string{"", "bad 1234 127.0.0.1 22", "192.0.2.1 1234 127.0.0.1 99999"} {
+		if _, err := sshConnectionSpec("admin", "2222", connection); err == nil {
+			t.Fatalf("accepted %q", connection)
+		}
+	}
+}
+
+func TestSSHListeners(t *testing.T) {
+	for _, test := range []struct {
+		dump  string
+		valid bool
+	}{
+		{"port 2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:2222", true},
+		{"port 2222\nlistenaddress 0.0.0.0:22", false},
+		{"port 2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:22", false},
+		{"port 2222", false},
+		{"port 22\nlistenaddress [::]:2222", false},
+	} {
+		if err := validateSSHListeners(test.dump, "2222"); (err == nil) != test.valid {
+			t.Errorf("%q: %v", test.dump, err)
+		}
+	}
+}
+
+func TestSSHBanner(t *testing.T) {
+	for _, banner := range []string{"SSH-2.0-OpenSSH_test\r\n", "HTTP/1.1 200 OK\r\n"} {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			conn, err := listener.Accept()
+			if err == nil {
+				_, _ = conn.Write([]byte(banner))
+				conn.Close()
+			}
+		}()
+		err = checkSSHBanner(listener.Addr().String())
+		listener.Close()
+		if (err == nil) != strings.HasPrefix(banner, "SSH-") {
+			t.Fatalf("banner %q: %v", banner, err)
+		}
+	}
+}
+
+func TestPanelSettings(t *testing.T) {
+	valid := "port: 3\nwebBasePath: /private/\nlistenIP: 127.0.0.1\n"
+	if err := verifyPanelSettings(valid, "/private/", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range []string{
+		"Failed to set port",
+		strings.Replace(valid, "3", "30", 1),
+		strings.Replace(valid, "private", "other", 1),
+		strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1),
+	} {
+		if err := verifyPanelSettings(output, "/private/", "127.0.0.1"); err == nil {
+			t.Fatalf("accepted invalid settings %q", output)
+		}
+	}
+}
+
+func TestUpgradeStopsOnError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DEBIAN_FRONTEND", "")
+	t.Setenv("TRACE", filepath.Join(dir, "calls"))
+	script := "#!/bin/sh\necho \"$*\" >> \"$TRACE\"\ncase \"$*\" in *dist-upgrade*) exit 42;; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "apt-get"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	previousResults, updated := results, aptUpdated
+	defer func() { results, aptUpdated = previousResults, updated }()
+	results = nil
+	beginStep("APT")
+	aptDistUpgrade()
+	calls, err := os.ReadFile(os.Getenv("TRACE"))
+	if err != nil || !strings.Contains(string(calls), "dist-upgrade") || strings.Contains(string(calls), "autoremove") {
+		t.Fatalf("unexpected apt calls %q: %v", calls, err)
+	}
+	if printResults() != 1 {
+		t.Fatal("upgrade failure should set exit code 1")
+	}
+}
+
+func TestStepResults(t *testing.T) {
+	old := results
+	defer func() { results = old }()
+	results = nil
+	beginStep("ok")
+	if printResults() != 0 {
+		t.Fatal("expected success")
+	}
+	beginStep("warning")
+	warnStep()
+	if printResults() != 2 {
+		t.Fatal("expected warning")
+	}
+	beginStep("failed")
+	failStep()
+	warnStep()
+	beginStep("skipped")
+	markStep(stepSkipped)
+	if printResults() != 1 || results[0].status != stepOK || results[1].status != stepWarning {
+		t.Fatalf("unexpected results: %v", results)
+	}
+}
+
+func TestStrictModesHome(t *testing.T) {
+	dir := t.TempDir()
+	uid := strconv.Itoa(os.Getuid())
+	if err := checkSSHHome(dir, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSSHHome(dir, uid); err == nil {
+		t.Fatal("group-writable home accepted")
+	}
+}
+
+func TestUFWAllowsSSHBeforeDeny(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DEBIAN_FRONTEND", "")
+	t.Setenv("SSH_CONNECTION", "192.0.2.40 42000 127.0.0.1 22")
+	t.Setenv("TRACE", filepath.Join(dir, "calls"))
+	for _, name := range []string{"apt-get", "ufw"} {
+		script := "#!/bin/sh\necho \"$*\" >> \"$TRACE\"\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			_, _ = conn.Write([]byte("SSH-2.0-test\r\n"))
+			conn.Close()
+		}
+	}()
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	if !configureUFW(port, "", true, false) {
+		t.Fatal("expected UFW setup to succeed")
+	}
+	calls, err := os.ReadFile(os.Getenv("TRACE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace := string(calls)
+	allow := strings.Index(trace, "prepend allow "+port+"/tcp")
+	deny := strings.Index(trace, "default deny incoming")
+	if allow < 0 || deny <= allow || strings.Contains(trace, "allow 3/tcp") {
+		t.Fatalf("unexpected firewall commands: %s", trace)
 	}
 }

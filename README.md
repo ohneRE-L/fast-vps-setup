@@ -9,11 +9,11 @@ An automated **Go** tool for fast, safe, and hardened configuration of a fresh *
 At startup, an interactive **12-component menu** lets you pick only what you need using comma/space/semicolon lists, ranges (e.g., `1-4,7,12`), `'all'` for everything, or `0` to exit:
 
 1. **Change SSH Port (optional):** Moves SSH to a custom port (`1–65535`) while blocking reserved service/proxy ports (`3`, `443`, `8443`, `9000`, `10443`, `40000`). Supports classic `sshd`/`ssh.service` and Ubuntu 22.04/24.04 `ssh.socket`, pre-allows the new port if UFW is already active, validates with `sshd -t` / `sshd -T` with automatic rollback on failure, and syncs any existing Fail2Ban `[sshd]` jail to the new port.
-2. **SSH Key Hardening (optional, recommended):** Validates public key format (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp*`, `sk-*`), installs the key for `root` (and `SUDO_USER` when run via `sudo`), and disables password and keyboard-interactive authentication — verifying effective `sshd -T` config with automatic rollback to prevent lockout.
+2. **SSH key setup:** Checks the key with `ssh-keygen`, installs it for `root` and the invoking `SUDO_USER`, then checks `sshd -T -C` for the client address and target port. Password and keyboard-interactive login are disabled only after these checks. If `SSH_CONNECTION` is missing or invalid, the key is installed and the current login methods are preserved.
 3. **Firewall (UFW, optional):** Sets `default deny incoming` / `allow outgoing`, prepends your SSH rule first to prevent lockout, removes stale SSH port rules on port change, and applies labeled rules:
    * **SSH** (`<port>/tcp`, `#SSH`) — current or newly configured SSH port.
    * **443** (`443/tcp` & `443/udp`, `#VPN`) — opened when **3x-ui** or **telemt** is selected or already installed.
-   * **3/tcp** (`#PANEL`) — 3x-ui web panel (opened when **3x-ui** is selected or installed).
+   * **3/tcp** (`#PANEL`) — opened after successful 3x-ui setup when public access is explicitly selected.
    * **10443/tcp** (`#SUBSCRIPTION`) — 3x-ui subscriptions (opened when **3x-ui** is selected or installed).
    * **8443/tcp** (`#telemt`) — opened when **telemt** is selected or installed.
    * **9000** (`deny`, `#nginx`) & **40000** (`deny`, `#warp`) — explicitly blocked from external access.
@@ -36,7 +36,7 @@ At startup, an interactive **12-component menu** lets you pick only what you nee
 
 ## 🚀 Installation
 
-Run as **root** (or prepend `sudo` before `bash`) on a Debian / Ubuntu server:
+Run as **root** on Debian or Ubuntu. When using sudo for SSH setup, prepend `sudo --preserve-env=SSH_CONNECTION` to `bash` if allowed by your sudo policy.
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"
@@ -48,16 +48,16 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/
 
 ## 🔑 After Installation
 
-Upon completion, the tool prints a summary with your active **SSH Port** and (if installed) **3x-ui Panel** credentials:
+The summary lists each component and the SSH port. Exit codes are `0` for success or a normal skip, `2` for warnings, and `1` for errors. Errors take precedence. After successful 3x-ui setup the summary includes the following items.
 
-* **Full URL** (`http://<IP>:3/<secret_path>/`)
+* **Panel URL** and the SSH tunnel command in local mode
 * **Login** (randomly generated)
 * **Password** (randomly generated)
 * **`x-ui` CLI command** available in the console
 
-> **NOTE:** Visiting `http://<IP>:3` without the secret path intentionally returns `404` to hide the panel from scanners. Always use the full secret URL.
->
-> **SECURITY:** By default, 3x-ui listens over plaintext HTTP on port `3`. Configure SSL/TLS certificates in the panel or connect through an SSH tunnel (`ssh -L 3:127.0.0.1:3 -p <SSH_PORT> root@<IP>`) to protect your credentials in transit. If you updated the kernel or enabled BBR, reboot the server (`reboot`) to apply all changes.
+The default choice `1` binds 3x-ui to `127.0.0.1:3`. Run the printed SSH command on your computer, keep it running, then open `http://127.0.0.1:8080/<secret_path>/`. Choice `2` allows public HTTP on port `3`. Configure TLS before sending credentials over a public network.
+
+Keep the current session open until you have tested a second SSH login. The local SSH banner check cannot verify your provider’s firewall. Reboot after kernel updates or enabling BBR.
 
 ---
 
@@ -72,11 +72,11 @@ Upon completion, the tool prints a summary with your active **SSH Port** and (if
 На старте открывается интерактивное **меню из 12 компонентов** с поддержкой списков через запятую/пробел/точку с запятой, диапазонов (например, `1-4,7,12`), ключевого слова `'all'` (выбрать всё) и выхода по `0`:
 
 1. **Смена порта SSH (опционально):** Переносит SSH на выбранный порт (`1–65535`) с защитой от конфликтов с зарезервированными портами (`3`, `443`, `8443`, `9000`, `10443`, `40000`). Полностью поддерживает как классический `sshd`/`ssh.service`, так и `ssh.socket` в Ubuntu 22.04/24.04, заранее открывает новый порт в активном UFW, проверяет конфигурацию через `sshd -t` / `sshd -T` с автоматическим откатом при ошибке и синхронизирует порт в существующем jail `[sshd]` Fail2Ban.
-2. **Установка SSH-ключа (опционально, рекомендуется):** Проверяет формат публичного ключа (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp*`, `sk-*`), добавляет его для `root` (и `SUDO_USER` при запуске через `sudo`), после чего отключает парольную и keyboard-interactive авторизацию с проверкой итогового `sshd -T` и откатом для защиты от потери доступа (lockout).
+2. **Установка SSH-ключа.** Утилита проверяет ключ через `ssh-keygen`, добавляет его для `root` и пользователя `SUDO_USER`, затем проверяет `sshd -T -C` для адреса клиента и целевого порта. Парольный и keyboard-interactive вход отключаются после успешной проверки. Если `SSH_CONNECTION` отсутствует или некорректна, ключ устанавливается с сохранением текущих способов входа.
 3. **Настройка Firewall (UFW, опционально):** Включает политику `deny incoming` / `allow outgoing`, добавляет правило SSH первым (`prepend`) для защиты от блокировки, автоматически удаляет старое правило при смене порта и настраивает порты с комментариями:
    * **SSH** (`<порт>/tcp`, `#SSH`) — текущий или новый порт SSH.
    * **443** (`443/tcp` и `443/udp`, `#VPN`) — открывается при выборе или наличии **3x-ui** / **telemt**.
-   * **3/tcp** (`#PANEL`) — панель управления 3x-ui (открывается при выборе или наличии **3x-ui**).
+   * **3/tcp** (`#PANEL`) — открывается после успешной настройки 3x-ui при явном выборе публичного доступа.
    * **10443/tcp** (`#SUBSCRIPTION`) — подписки 3x-ui (открывается при выборе или наличии **3x-ui**).
    * **8443/tcp** (`#telemt`) — открывается при выборе или наличии **telemt**.
    * **9000** (`deny`, `#nginx`) и **40000** (`deny`, `#warp`) — явно закрываются для внешнего доступа.
@@ -99,7 +99,7 @@ Upon completion, the tool prints a summary with your active **SSH Port** and (if
 
 ## 🚀 Установка
 
-Выполните от имени **root** (или добавьте `sudo` перед `bash`) на сервере с Debian / Ubuntu:
+Запустите команду от имени **root** на Debian или Ubuntu. При настройке SSH через sudo добавьте перед `bash` параметр `sudo --preserve-env=SSH_CONNECTION`, если это разрешено политикой sudo.
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"
@@ -111,13 +111,13 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/
 
 ## 🔑 После установки
 
-По завершении работы утилита выведет итоговую сводку с активным **SSH-портом** и (если выбрана) данными для входа в **панель 3x-ui**:
+В сводке показаны результаты по компонентам и порт SSH. Коды выхода — `0` при успехе или штатном пропуске, `2` при предупреждениях и `1` при ошибках. Ошибки имеют приоритет. После успешной настройки 3x-ui в сводке также появятся следующие данные.
 
-* **Полная ссылка** (`http://<IP>:3/<секретный_путь>/`)
+* **Ссылка на панель** и команда SSH-туннеля для локального режима
 * **Логин** (сгенерирован случайно)
 * **Пароль** (сгенерирован случайно)
 * **Команда `x-ui`**, доступная в консоли сервера
 
-> **ПРИМЕЧАНИЕ:** При попытке открыть `http://<IP>:3` без секретного пути сервер намеренно вернёт ошибку `404` для защиты от сетевых сканеров. Используйте только полную секретную ссылку.
->
-> **БЕЗОПАСНОСТЬ:** По умолчанию панель 3x-ui работает по незашифрованному HTTP на порту `3`. Для защиты учётных данных настройте SSL/TLS-сертификат в панели или подключайтесь через SSH-туннель (`ssh -L 3:127.0.0.1:3 -p <SSH_PORT> root@<IP>`). После обновления ядра или включения BBR рекомендуется перезагрузить сервер командой `reboot`.
+По умолчанию (вариант `1`) панель слушает `127.0.0.1:3`. Запустите выведенную команду SSH на своём компьютере, оставьте терминал открытым и перейдите по адресу `http://127.0.0.1:8080/<секретный_путь>/`. Вариант `2` включает публичный HTTP на порту `3`. Настройте TLS перед передачей учётных данных через публичную сеть.
+
+Оставьте текущую сессию открытой до проверки входа во втором терминале. Локальная проверка ответа SSH не охватывает сетевой экран провайдера. После обновления ядра или включения BBR рекомендуется перезагрузка.

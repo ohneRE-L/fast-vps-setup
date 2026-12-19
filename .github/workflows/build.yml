@@ -55,8 +55,9 @@ jobs:
           sudo mkdir -p /etc/ssh/sshd_config.d
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/50-cloud-init.conf
 
-          # Ensure ssh service or socket is active
-          sudo systemctl restart ssh || sudo systemctl restart ssh.socket || true
+          # Avoid consuming the service start limit when SSH is already active.
+          sudo systemctl start ssh || sudo systemctl start ssh.socket
+          trap 'sudo ss -tlnp; sudo journalctl -u ssh.socket -u ssh.service -n 50 --no-pager' ERR
 
           # OpenSSH StrictModes requires a home directory writable only by its owner.
           chmod go-w "$HOME"

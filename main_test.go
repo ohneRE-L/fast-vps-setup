@@ -171,6 +171,19 @@ func TestSSHListeners(t *testing.T) {
 	}
 }
 
+func TestSSHSocketConfig(t *testing.T) {
+	dump := "port 2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:2222\n"
+	got, err := sshSocketConfig(dump, "2222")
+	want := "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=[::]:2222\nListenStream=0.0.0.0:2222\n"
+	if err != nil || got != want {
+		t.Fatalf("dual stack: %q, %v", got, err)
+	}
+	got, err = sshSocketConfig("port 2222\nlistenaddress 192.0.2.1:2222", "2222")
+	if err != nil || !strings.HasSuffix(got, "ListenStream=192.0.2.1:2222\n") || strings.Contains(got, "[::]") {
+		t.Fatalf("specific address: %q, %v", got, err)
+	}
+}
+
 func TestSSHBanner(t *testing.T) {
 	for _, banner := range []string{"SSH-2.0-OpenSSH_test\r\n", "HTTP/1.1 200 OK\r\n"} {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")

@@ -68,6 +68,26 @@ func validateSSHListeners(dump, port string) error {
 	return nil
 }
 
+// A bare ListenStream port can be IPv6-only. Preserve the addresses chosen
+// by sshd, with separate sockets for the IPv4 and IPv6 wildcards.
+func sshSocketConfig(dump, port string) (string, error) {
+	if err := validateSSHListeners(dump, port); err != nil {
+		return "", err
+	}
+	var config strings.Builder
+	config.WriteString("[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\n")
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(dump, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "listenaddress") || seen[fields[1]] {
+			continue
+		}
+		seen[fields[1]] = true
+		fmt.Fprintf(&config, "ListenStream=%s\n", strings.ReplaceAll(fields[1], "%", "%%"))
+	}
+	return config.String(), nil
+}
+
 func checkSSHBanner(address string) error {
 	conn, err := net.DialTimeout("tcp", address, time.Second)
 	if err != nil {
@@ -92,13 +112,19 @@ func verifySSHPort(port string) error {
 	if fields := strings.Fields(os.Getenv("SSH_CONNECTION")); len(fields) == 4 && net.ParseIP(fields[2]) != nil {
 		hosts = []string{fields[2]}
 	}
-	var err error
-	for _, host := range hosts {
-		if err = checkSSHBanner(net.JoinHostPort(host, port)); err == nil {
-			return nil
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		var err error
+		for _, host := range hosts {
+			if err = checkSSHBanner(net.JoinHostPort(host, port)); err == nil {
+				return nil
+			}
 		}
+		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+			return fmt.Errorf("cannot verify SSH on port %s: %w", port, err)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-	return fmt.Errorf("cannot verify SSH on port %s: %w", port, err)
 }
 
 func restoreSSHFiles(rb *fileRollback) bool {
@@ -240,10 +266,13 @@ func applySSHPort(port, prevPort string) error {
 		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -t failed, reverting changes: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if outT, err := runSSHDTestDump(""); err != nil {
+	outT, err := runSSHDTestDump("")
+	if err != nil {
 		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -T verification failed, reverting changes: %w", err)
-	} else if err := validateSSHListeners(string(outT), port); err != nil {
+	}
+	socketConfig, err := sshSocketConfig(string(outT), port)
+	if err != nil {
 		restoreSSHFiles(&rb)
 		return err
 	}
@@ -285,13 +314,11 @@ func applySSHPort(port, prevPort string) error {
 		if err := run("systemctl", "daemon-reload"); err != nil {
 			return err
 		}
-		if err := run("systemctl", "restart", "ssh.socket"); err != nil {
-			return err
-		}
+		// Let systemd order both units in a single restart transaction.
 		if activeUnit != "" {
-			return run("systemctl", "restart", activeUnit)
+			return run("systemctl", "restart", "ssh.socket", activeUnit)
 		}
-		return nil
+		return run("systemctl", "restart", "ssh.socket")
 	}
 
 	rollback := func(restartNeeded bool) {
@@ -319,8 +346,7 @@ func applySSHPort(port, prevPort string) error {
 			return err
 		}
 		// Override earlier ListenStream directives without deleting administrator drop-ins.
-		data := fmt.Sprintf("[Socket]\nListenStream=\nListenStream=%s\n", port)
-		if err := rb.WriteFile(dir+"/zz-fast-vps-port.conf", []byte(data), 0644); err != nil {
+		if err := rb.WriteFile(dir+"/zz-fast-vps-port.conf", []byte(socketConfig), 0644); err != nil {
 			rollback(false)
 			return err
 		}

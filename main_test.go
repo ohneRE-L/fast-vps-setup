@@ -175,6 +175,29 @@ func TestCurrentSSHPorts(t *testing.T) {
 	}
 }
 
+func TestResolveCurrentSSHPort(t *testing.T) {
+	for _, test := range []struct {
+		session, listener, reachable, want string
+	}{
+		{"22", "2222", ",2222,", "2222"},
+		{"22", "2222", ",22,2222,", ""},
+		{"22", "2222", ",22,", ""},
+		{"22", "", ",22,", ""},
+		{"", "2222", ",2222,", "2222"},
+		{"2222", "2222", ",2222,", "2222"},
+	} {
+		probe := func(port string) error {
+			if strings.Contains(test.reachable, ","+port+",") {
+				return nil
+			}
+			return os.ErrNotExist
+		}
+		if got := resolveCurrentSSHPort(test.session, test.listener, probe); got != test.want {
+			t.Errorf("session %q, listener %q: got %q, want %q", test.session, test.listener, got, test.want)
+		}
+	}
+}
+
 func TestSSHListeners(t *testing.T) {
 	for _, test := range []struct {
 		dump  string

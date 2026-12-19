@@ -319,12 +319,12 @@ func parseSSHPortFromConfig(cfg string) string {
 }
 
 func validateSSHPortAuthentication(before, after string, root bool) error {
-	settings := func(dump string) map[string]string {
-		values := make(map[string]string)
+	settings := func(dump string) map[string][]string {
+		values := make(map[string][]string)
 		for _, line := range strings.Split(dump, "\n") {
 			name, value, ok := strings.Cut(strings.TrimSpace(line), " ")
 			if ok {
-				values[name] = strings.TrimSpace(value)
+				values[name] = append(values[name], strings.TrimSpace(value))
 			}
 		}
 		return values
@@ -343,11 +343,11 @@ func validateSSHPortAuthentication(before, after string, root bool) error {
 		"hostbasedauthentication", "gssapiauthentication", "kerberosauthentication",
 		"forcecommand", "chrootdirectory", "usepam",
 	} {
-		if old[name] != next[name] {
+		if !slices.Equal(old[name], next[name]) {
 			return fmt.Errorf("%s differs between the old and new SSH ports", name)
 		}
 	}
-	if root && next["permitrootlogin"] == "no" {
+	if root && slices.Contains(next["permitrootlogin"], "no") {
 		return fmt.Errorf("root login is disabled")
 	}
 	for _, name := range []string{
@@ -355,7 +355,7 @@ func validateSSHPortAuthentication(before, after string, root bool) error {
 		"challengeresponseauthentication", "hostbasedauthentication", "gssapiauthentication",
 		"kerberosauthentication",
 	} {
-		if next[name] == "yes" {
+		if slices.Contains(next[name], "yes") {
 			return nil
 		}
 	}

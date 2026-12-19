@@ -256,6 +256,17 @@ func currentSSHSessionPort(connection string) string {
 	return strconv.Itoa(port)
 }
 
+func resolveCurrentSSHPort(session, listener string, probe func(string) error) string {
+	if listener == "" || listener == session || session == "" {
+		return listener
+	}
+	// The original session can outlive a change to the listener.
+	if probe(listener) == nil && probe(session) != nil {
+		return listener
+	}
+	return ""
+}
+
 func listenAddressPort(dump string) string {
 	port := ""
 	for _, line := range strings.Split(dump, "\n") {
@@ -307,8 +318,8 @@ func checkSSHPortAuthentication(oldPort, newPort string) error {
 		login = "root"
 	}
 	connection := os.Getenv("SSH_CONNECTION")
-	if connection == "" {
-		connection = "127.0.0.1 49152 127.0.0.1 " + oldPort
+	if currentSSHSessionPort(connection) == "" || !isValidPort(oldPort) {
+		return fmt.Errorf("a valid SSH_CONNECTION and confirmed current port are required")
 	}
 	read := func(port string) (string, error) {
 		spec, err := sshConnectionSpec(login, port, connection)
@@ -329,22 +340,23 @@ func checkSSHPortAuthentication(oldPort, newPort string) error {
 	return validateSSHPortAuthentication(before, after, login == "root")
 }
 
+func finishSSHKeyEdits(edits *[]func(bool) error, commit bool) {
+	for i := len(*edits) - 1; i >= 0; i-- {
+		if err := (*edits)[i](commit); err != nil {
+			failStep()
+			log.Printf("❌ Could not finalize authorized_keys: %v", err)
+		}
+	}
+	*edits = nil
+}
+
 func applySSHPort(port, prevPort, key string) error {
 	var keyEdits []func(bool) error
 	committed := false
-	finishKeys := func(commit bool) {
-		for i := len(keyEdits) - 1; i >= 0; i-- {
-			if err := keyEdits[i](commit); err != nil {
-				log.Printf("❌ Could not finalize authorized_keys: %v", err)
-			}
-		}
-		keyEdits = nil
-	}
-	defer func() { finishKeys(committed) }()
-	if key == "" {
-		if err := checkSSHPortAuthentication(prevPort, port); err != nil {
-			return fmt.Errorf("cannot confirm SSH authentication on port %s: %w", port, err)
-		}
+	defer func() { finishSSHKeyEdits(&keyEdits, committed) }()
+	// Compare original policies before making the intentional key changes.
+	if err := checkSSHPortAuthentication(prevPort, port); err != nil {
+		return fmt.Errorf("cannot confirm SSH authentication on port %s: %w", port, err)
 	}
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
 	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
@@ -438,7 +450,7 @@ func applySSHPort(port, prevPort, key string) error {
 	}
 
 	if key != "" {
-		if _, err := prepareSSHKey(key, port, &rb, &keyEdits); err != nil {
+		if _, err := prepareSSHKey(key, port, &rb, &keyEdits, true); err != nil {
 			restoreSSHFiles(&rb)
 			return err
 		}
@@ -487,7 +499,7 @@ func applySSHPort(port, prevPort, key string) error {
 
 	rollback := func(restartNeeded bool) {
 		restored := restoreSSHFiles(&rb)
-		finishKeys(false)
+		finishSSHKeyEdits(&keyEdits, false)
 		if restartNeeded && restored {
 			if err := restart(); err != nil {
 				log.Printf("❌ Failed to restart SSH during rollback: %v\n", err)
@@ -679,7 +691,7 @@ func checkSSHHome(home, uid string) error {
 	return nil
 }
 
-func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error) (bool, error) {
+func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error, requireContext bool) (bool, error) {
 	key = strings.TrimSpace(key)
 	if !isValidSSHPublicKey(key) {
 		return false, fmt.Errorf("%s", T.InvalidSSHKey)
@@ -730,8 +742,11 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 	}
 
 	spec, err := sshConnectionSpec(checkUser, port, os.Getenv("SSH_CONNECTION"))
+	if !isValidPort(port) {
+		err = fmt.Errorf("current listening SSH port is unknown")
+	}
 	if err != nil {
-		if edits != nil {
+		if requireContext {
 			return false, err
 		}
 		if _, installErr := install(); installErr != nil {
@@ -843,7 +858,10 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 
 func setupSSHKey(key, port string) {
 	var rb fileRollback
-	configured, err := prepareSSHKey(key, port, &rb, nil)
+	var edits []func(bool) error
+	committed := false
+	defer func() { finishSSHKeyEdits(&edits, committed) }()
+	configured, err := prepareSSHKey(key, port, &rb, &edits, false)
 	if err != nil {
 		failStep()
 		restoreSSHFiles(&rb)
@@ -851,6 +869,7 @@ func setupSSHKey(key, port string) {
 		return
 	}
 	if !configured {
+		committed = true
 		return
 	}
 
@@ -866,21 +885,26 @@ func setupSSHKey(key, port string) {
 		if activeUnit != "" {
 			if err := run("systemctl", "restart", activeUnit); err != nil {
 				failStep()
+				finishSSHKeyEdits(&edits, false)
 				if restoreSSHFiles(&rb) {
 					_ = run("systemctl", "restart", activeUnit)
 				}
 				log.Printf("⚠️ SSH restart failed, reverting configuration: %v\n", err)
+				return
 			}
 		}
 	} else {
 		if err := restartSSHDaemon(); err != nil {
 			failStep()
+			finishSSHKeyEdits(&edits, false)
 			if restoreSSHFiles(&rb) {
 				_ = restartSSHDaemon()
 			}
 			log.Printf("⚠️ SSH restart failed, reverting configuration: %v\n", err)
+			return
 		}
 	}
+	committed = true
 }
 
 func disableSSHSocket(preservedPort string) {

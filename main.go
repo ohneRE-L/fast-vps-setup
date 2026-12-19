@@ -225,10 +225,7 @@ func main() {
 	updateSystemChoice := chosen["11"]
 	setupSwapChoice := chosen["12"]
 
-	initialSSHPort := currentSSHSessionPort(os.Getenv("SSH_CONNECTION"))
-	if initialSSHPort == "" {
-		initialSSHPort = getCurrentSSHPort()
-	}
+	initialSSHPort := resolveCurrentSSHPort(currentSSHSessionPort(os.Getenv("SSH_CONNECTION")), getCurrentSSHPort(), verifySSHPort)
 	sshPort := initialSSHPort
 	if changeSSHPortChoice {
 		for {
@@ -391,7 +388,7 @@ func main() {
 			failStep()
 			log.Print("⚠️ Cannot configure SSH authentication without a confirmed port")
 		} else {
-			setupSSHKey(sshKey, "")
+			setupSSHKey(sshKey, sshPort)
 		}
 	}
 

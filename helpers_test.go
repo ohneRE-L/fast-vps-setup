@@ -538,6 +538,17 @@ func TestSSHPortAuthentication(t *testing.T) {
 	}
 }
 
+func TestSSHPortAuthenticationPreservesRepeatedRules(t *testing.T) {
+	base := "pubkeyauthentication yes\npasswordauthentication yes\n"
+	for _, name := range []string{"denyusers", "allowusers", "denygroups", "allowgroups"} {
+		old := base + name + " guest\n"
+		next := base + name + " admin\n" + name + " guest\n"
+		if err := validateSSHPortAuthentication(old, next, false); err == nil {
+			t.Errorf("ignored the first %s rule", name)
+		}
+	}
+}
+
 func TestSSHKeyPolicy(t *testing.T) {
 	ed25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", encodeSSHWireFields(make([]byte, 32)))
 	modulus := make([]byte, 257)

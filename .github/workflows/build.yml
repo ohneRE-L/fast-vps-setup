@@ -72,27 +72,27 @@ jobs:
           # A fixed ListenAddress must prevent a conflicting change before any restart.
           echo 'ListenAddress 0.0.0.0:22' | sudo tee /etc/ssh/sshd_config.d/01-test-bind.conf
           rc=0
-          printf "2\n1\n2222\n" | sudo ./setup_server || rc=$?
+          printf "2\n1\n2222\n" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server || rc=$?
           test "$rc" = 1
           sudo sshd -T | grep -Fx 'port 22'
           sudo rm /etc/ssh/sshd_config.d/01-test-bind.conf
 
-          # The live session port takes precedence over the Port directive.
+          # A stale session port must not hide a restriction on the active listener.
           rc=0
-          printf '\nMatch LocalPort 2200\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config.d/01-test-session-port.conf
+          printf '\nMatch LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config.d/01-test-session-port.conf
           printf '2\n2\n%s\n' "$REJECTED_KEY" |
             sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 2200" ./setup_server > "$RUNNER_TEMP/session-port.log" || rc=$?
           test "$rc" = 1
-          grep -Fx '📡 SSH Port: 2200' "$RUNNER_TEMP/session-port.log"
+          grep -Fx '📡 SSH Port: 22' "$RUNNER_TEMP/session-port.log"
           sudo rm /etc/ssh/sshd_config.d/01-test-session-port.conf
 
           # Match rules for the remote address must prevent disabling passwords.
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
-          printf '\nMatch Address 192.0.2.40 LocalPort 2200\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
+          printf '\nMatch Address 192.0.2.40 LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
           rc=0
-          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 2200" ./setup_server || rc=$?
+          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 22" ./setup_server || rc=$?
           test "$rc" = 1
-          sudo sshd -T -C "user=$(id -un),host=192.0.2.40,addr=192.0.2.40,laddr=127.0.0.1,lport=2200" | grep -Fx 'passwordauthentication yes'
+          sudo sshd -T -C "user=$(id -un),host=192.0.2.40,addr=192.0.2.40,laddr=127.0.0.1,lport=22" | grep -Fx 'passwordauthentication yes'
           sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
 
           # A valid Ed25519 key must not disable passwords under an ECDSA-only policy.
@@ -125,6 +125,24 @@ jobs:
             exit 1
           fi
 
+          sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
+          printf '\nMatch LocalPort 2222\n    ForceCommand internal-sftp\n' | sudo tee -a /etc/ssh/sshd_config
+          rc=0
+          printf '2\n1,2\n2222\n%s\n' "$REJECTED_KEY" |
+            sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/force-command.log" 2>&1 || rc=$?
+          test "$rc" = 1
+          grep -F 'forcecommand differs' "$RUNNER_TEMP/force-command.log"
+          sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
+
+          sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
+          printf '\nMatch Address 192.0.2.40 LocalPort 2222\n    PubkeyAuthentication no\n    PasswordAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
+          rc=0
+          printf '2\n1\n2222\n' | sudo env -u SSH_CONNECTION ./setup_server > "$RUNNER_TEMP/no-session.log" 2>&1 || rc=$?
+          test "$rc" = 1
+          grep -F 'a valid SSH_CONNECTION' "$RUNNER_TEMP/no-session.log"
+          test -z "$(sudo ss -H -tln '( sport = :2222 )')"
+          sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
+
           # An operational failure after preparing the key must roll back both changes.
           mkdir "$RUNNER_TEMP/mock-bin"
           printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/mock-bin/ufw"
@@ -139,6 +157,28 @@ jobs:
           sudo sshd -T | grep -Fx 'passwordauthentication yes'
           if sudo grep -qF "$REJECTED_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys; then
             echo "ERROR: a key from the failed operation is still authorized"
+            exit 1
+          fi
+
+          # Fail the first restart per unit, using real systemd for recovery.
+          cat > "$RUNNER_TEMP/mock-bin/systemctl" <<'EOF'
+          #!/bin/sh
+          if [ "$1" = restart ] && [ ! -e "$RESTART_MARKER.$2" ]; then
+            touch "$RESTART_MARKER.$2"
+            exit 1
+          fi
+          exec /usr/bin/systemctl "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
+          rc=0
+          printf '2\n2\n%s\n' "$REJECTED_KEY" |
+            sudo env PATH="$RUNNER_TEMP/mock-bin:$PATH" RESTART_MARKER="$RUNNER_TEMP/restart" SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/key-rollback.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/key-rollback.log"
+          test "$rc" = 1
+          grep -F 'SSH restart failed, reverting configuration' "$RUNNER_TEMP/key-rollback.log"
+          sudo sshd -T | grep -Fx 'passwordauthentication yes'
+          if sudo grep -qF "$REJECTED_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys; then
+            echo "ERROR: the key from the failed key-only setup is still authorized"
             exit 1
           fi
 

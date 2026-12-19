@@ -36,7 +36,7 @@ At startup, an interactive **12-component menu** lets you pick only what you nee
 
 ## 🚀 Installation
 
-Run as **root** on Debian or Ubuntu. When using sudo for SSH setup, prepend `sudo --preserve-env=SSH_CONNECTION` to `bash` if allowed by your sudo policy.
+Run as **root** on Debian or Ubuntu. To change the SSH port, run from an SSH session with `SSH_CONNECTION` available. When using sudo, prepend `sudo --preserve-env=SSH_CONNECTION` to `bash` if allowed by your sudo policy.
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"
@@ -99,7 +99,7 @@ Keep the current session open until you have tested a second SSH login. The loca
 
 ## 🚀 Установка
 
-Запустите команду от имени **root** на Debian или Ubuntu. При настройке SSH через sudo добавьте перед `bash` параметр `sudo --preserve-env=SSH_CONNECTION`, если это разрешено политикой sudo.
+Запустите команду от имени **root** на Debian или Ubuntu. Для смены порта выполняйте команду из SSH-сессии с доступной переменной `SSH_CONNECTION`. При запуске через sudo добавьте перед `bash` команду `sudo --preserve-env=SSH_CONNECTION`, если это разрешено политикой sudo.
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"

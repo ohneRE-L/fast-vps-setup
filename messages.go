@@ -29,6 +29,7 @@ type Messages struct {
 	Login                 string
 	Password              string
 	SSHPort               string
+	UnknownSSHPort        string
 	XUICommand            string
 	InstallingDNS         string
 	EnterSSHKey           string
@@ -76,6 +77,7 @@ var ruMsgs = Messages{
 	Login:                 "👤 Логин",
 	Password:              "🔑 Пароль",
 	SSHPort:               "📡 SSH порт",
+	UnknownSSHPort:        "не определён",
 	XUICommand:            "Команда 'x-ui' доступна в консоли.",
 	InstallingDNS:         ">>> 🌐 Настройка DNS (Cloudflare + Google)...",
 	EnterSSHKey:           "👉 Если у вас нет ключа, откройте новый терминал на вашем ПК и введите 'ssh-keygen -t ed25519'.\n👉 Затем скопируйте содержимое файла (обычно ~/.ssh/id_ed25519.pub).\n👉 Введите ваш публичный SSH-ключ:\n",
@@ -136,6 +138,7 @@ var enMsgs = Messages{
 	Login:                 "👤 Login",
 	Password:              "🔑 Password",
 	SSHPort:               "📡 SSH Port",
+	UnknownSSHPort:        "unknown",
 	XUICommand:            "The 'x-ui' command is available in the console.",
 	InstallingDNS:         ">>> 🌐 Configuring DNS (Cloudflare + Google)...",
 	EnterSSHKey:           "👉 If you don't have a key, open a new terminal on your PC and run 'ssh-keygen -t ed25519'.\n👉 Then copy the contents of the file (usually ~/.ssh/id_ed25519.pub).\n👉 Enter your public SSH key:\n",

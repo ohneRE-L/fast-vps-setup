@@ -225,7 +225,10 @@ func main() {
 	updateSystemChoice := chosen["11"]
 	setupSwapChoice := chosen["12"]
 
-	initialSSHPort := getCurrentSSHPort()
+	initialSSHPort := currentSSHSessionPort(os.Getenv("SSH_CONNECTION"))
+	if initialSSHPort == "" {
+		initialSSHPort = getCurrentSSHPort()
+	}
 	sshPort := initialSSHPort
 	if changeSSHPortChoice {
 		for {
@@ -343,18 +346,25 @@ func main() {
 	}
 
 	portChanged := false
-	authPort := ""
 	sshPortUncertain := false
 	if changeSSHPortChoice {
+		portStep := len(results)
 		beginStep(T.MenuOptions[0])
 		fmt.Println("\n" + T.SSHChange + sshPort)
-		if err := applySSHPort(sshPort, initialSSHPort); err != nil {
-			sshPortUncertain = true
+		if setupSSHKeyChoice {
+			beginStep(T.MenuOptions[1])
+			fmt.Println("\n" + T.InstallingSSHKey)
+		}
+		if err := applySSHPort(sshPort, initialSSHPort, sshKey); err != nil {
+			results[portStep].status = stepFailed
 			failStep()
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
-			sshPort = getCurrentSSHPort()
+			sshPort = initialSSHPort
+			sshPortUncertain = !isValidPort(sshPort) || verifySSHPort(sshPort) != nil
+			if sshPortUncertain {
+				sshPort = ""
+			}
 		} else {
-			authPort = sshPort
 			portChanged = sshPort != initialSSHPort
 		}
 	}
@@ -362,21 +372,26 @@ func main() {
 	if disableSSHSocketChoice {
 		beginStep(T.MenuOptions[9])
 		fmt.Println("\n" + T.DisablingSocket)
-		disableSSHSocket()
-		if results[len(results)-1].status == stepFailed {
-			sshPortUncertain = true
+		if !isValidPort(sshPort) || sshPortUncertain {
+			failStep()
+			log.Print("⚠️ Cannot switch SSH socket mode without a confirmed port")
+		} else {
+			disableSSHSocket(sshPort)
+			if results[len(results)-1].status == stepFailed && verifySSHPort(sshPort) != nil {
+				sshPortUncertain = true
+				sshPort = ""
+			}
 		}
-		sshPort = getCurrentSSHPort()
 	}
 
-	if setupSSHKeyChoice {
+	if setupSSHKeyChoice && !changeSSHPortChoice {
 		beginStep(T.MenuOptions[1])
 		fmt.Println("\n" + T.InstallingSSHKey)
 		if sshPortUncertain {
-			warnStep()
-			log.Print("⚠️ Skipping SSH authentication changes after failed port change")
+			failStep()
+			log.Print("⚠️ Cannot configure SSH authentication without a confirmed port")
 		} else {
-			setupSSHKey(sshKey, authPort)
+			setupSSHKey(sshKey, "")
 		}
 	}
 
@@ -393,7 +408,10 @@ func main() {
 		if portChanged {
 			stalePort = initialSSHPort
 		}
-		if !configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt) {
+		if !isValidPort(sshPort) {
+			failStep()
+			log.Print("⚠️ Cannot configure UFW without a confirmed SSH port")
+		} else if !configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt) {
 			failStep()
 		}
 	}
@@ -406,8 +424,13 @@ func main() {
 	if installFail2BanChoice {
 		beginStep(T.MenuOptions[7])
 		fmt.Println("\n" + T.InstallingF2B)
-		installFail2Ban(sshPort)
-	} else if portChanged && fileExists("/etc/fail2ban/jail.d/sshd.local") {
+		if !isValidPort(sshPort) {
+			failStep()
+			log.Print("⚠️ Cannot configure Fail2Ban without a confirmed SSH port")
+		} else {
+			installFail2Ban(sshPort)
+		}
+	} else if portChanged && isValidPort(sshPort) && fileExists("/etc/fail2ban/jail.d/sshd.local") {
 		beginStep("Fail2Ban SSH")
 		syncFail2BanSSHPort(sshPort)
 	}
@@ -468,7 +491,9 @@ func main() {
 			if login == "" {
 				login = "root"
 			}
-			fmt.Printf("ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p %s %s@%s\n", sshPort, login, ip)
+			if isValidPort(sshPort) {
+				fmt.Printf("ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p %s %s@%s\n", sshPort, login, ip)
+			}
 			fmt.Printf("%s: http://127.0.0.1:8080/%s/\n", T.URL, secretPath)
 		}
 	}
@@ -479,6 +504,9 @@ func main() {
 		fmt.Printf("%s:  %s\n", T.Login, adminUser)
 		fmt.Printf("%s: %s\n", T.Password, adminPass)
 		fmt.Println(strings.Repeat("-", 50))
+	}
+	if sshPort == "" {
+		sshPort = T.UnknownSSHPort
 	}
 	fmt.Printf("%s: %s\n", T.SSHPort, sshPort)
 	fmt.Println(strings.Repeat("=", 50))

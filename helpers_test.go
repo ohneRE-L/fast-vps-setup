@@ -518,6 +518,26 @@ func TestValidateEffectiveSSHDKeyFile(t *testing.T) {
 	}
 }
 
+func TestSSHPortAuthentication(t *testing.T) {
+	old := "pubkeyauthentication yes\npasswordauthentication yes\npermitrootlogin yes\n"
+	if err := validateSSHPortAuthentication(old+"port 22\n", old+"port 2222\n", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []string{
+		"pubkeyauthentication no\npasswordauthentication no\npermitrootlogin yes\n",
+		old + "authenticationmethods publickey,password\n",
+		old + "denyusers root\n",
+	} {
+		if err := validateSSHPortAuthentication(old, changed, true); err == nil {
+			t.Errorf("accepted altered policy %q", changed)
+		}
+	}
+	disabled := "pubkeyauthentication no\npasswordauthentication no\n"
+	if err := validateSSHPortAuthentication(disabled, disabled, true); err == nil {
+		t.Fatal("accepted a port with no login methods")
+	}
+}
+
 func TestSSHKeyPolicy(t *testing.T) {
 	ed25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", encodeSSHWireFields(make([]byte, 32)))
 	modulus := make([]byte, 257)

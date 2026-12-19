@@ -159,6 +159,22 @@ func TestSSHConnectionSpec(t *testing.T) {
 	}
 }
 
+func TestCurrentSSHPorts(t *testing.T) {
+	if got := currentSSHSessionPort("192.0.2.40 42000 127.0.0.1 2222"); got != "2222" {
+		t.Errorf("session port = %q", got)
+	}
+	if got := currentSSHSessionPort("not an SSH connection"); got != "" {
+		t.Errorf("invalid session yielded port %q", got)
+	}
+	dump := "port 22\nlistenaddress 127.0.0.1:2222\nlistenaddress [::1]:2222\n"
+	if got := listenAddressPort(dump); got != "2222" {
+		t.Errorf("listener port = %q", got)
+	}
+	if got := listenAddressPort(dump + "listenaddress 127.0.0.1:22\n"); got != "" {
+		t.Errorf("ambiguous listener port = %q", got)
+	}
+}
+
 func TestSSHListeners(t *testing.T) {
 	for _, test := range []struct {
 		dump  string

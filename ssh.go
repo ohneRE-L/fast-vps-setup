@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -247,60 +248,104 @@ func restartSSHDaemon() error {
 	return run("systemctl", "restart", "ssh")
 }
 
-func getCurrentSSHPort() string {
-	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
-	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
-	if isSSHSocketActive(string(outActive), string(outEnabled)) {
-		if listenOut, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output(); err == nil {
-			if port := parseSSHSocketListenPort(string(listenOut)); port != "" {
-				return port
-			}
-		}
-		if matches, err := filepath.Glob("/etc/systemd/system/ssh.socket.d/*.conf"); err == nil {
-			sort.Strings(matches)
-			var combined strings.Builder
-			for _, m := range matches {
-				if data, err := os.ReadFile(m); err == nil {
-					combined.Write(data)
-					combined.WriteByte('\n')
-				}
-			}
-			if port := parseSSHSocketDropInPort(combined.String()); port != "" {
-				return port
-			}
-		}
+func currentSSHSessionPort(connection string) string {
+	if _, err := sshConnectionSpec("root", "", connection); err != nil {
+		return ""
 	}
-
-	if out, err := sshListenerDump(""); err == nil {
-		if port := parseSSHPortFromConfig(string(out)); port != "" {
-			return port
-		}
-	}
-
-	data, mainErr := os.ReadFile("/etc/ssh/sshd_config")
-	if mainErr != nil || hasActiveSSHDInclude(string(data)) {
-		if matches, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
-			sort.Strings(matches)
-			for _, p := range matches {
-				if dropData, err := os.ReadFile(p); err == nil {
-					if port := parseSSHPortFromConfig(string(dropData)); port != "" {
-						return port
-					}
-				}
-			}
-		}
-	}
-
-	if mainErr != nil {
-		return "22"
-	}
-	if port := parseSSHPortFromConfig(string(data)); port != "" {
-		return port
-	}
-	return "22"
+	port, _ := strconv.Atoi(strings.Fields(connection)[3])
+	return strconv.Itoa(port)
 }
 
-func applySSHPort(port, prevPort string) error {
+func listenAddressPort(dump string) string {
+	port := ""
+	for _, line := range strings.Split(dump, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "listenaddress" {
+			continue
+		}
+		if len(fields) != 2 {
+			return ""
+		}
+		_, candidate, err := net.SplitHostPort(fields[1])
+		if err != nil || !isValidPort(candidate) || (port != "" && port != candidate) {
+			return ""
+		}
+		port = candidate
+	}
+	return port
+}
+
+func getCurrentSSHPort() string {
+	if isServiceActive("ssh.socket") {
+		out, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output()
+		if err != nil {
+			return ""
+		}
+		addresses, err := sshSocketAddresses(string(out))
+		if err != nil {
+			return ""
+		}
+		port := ""
+		for _, address := range addresses {
+			_, candidate, _ := net.SplitHostPort(address)
+			if port != "" && port != candidate {
+				return ""
+			}
+			port = candidate
+		}
+		return port
+	}
+	if out, err := sshListenerDump(""); err == nil {
+		return listenAddressPort(string(out))
+	}
+	return ""
+}
+
+func checkSSHPortAuthentication(oldPort, newPort string) error {
+	login := strings.TrimSpace(os.Getenv("SUDO_USER"))
+	if login == "" {
+		login = "root"
+	}
+	connection := os.Getenv("SSH_CONNECTION")
+	if connection == "" {
+		connection = "127.0.0.1 49152 127.0.0.1 " + oldPort
+	}
+	read := func(port string) (string, error) {
+		spec, err := sshConnectionSpec(login, port, connection)
+		if err != nil {
+			return "", err
+		}
+		out, err := runSSHDTestDump(spec)
+		return string(out), err
+	}
+	before, err := read(oldPort)
+	if err != nil {
+		return err
+	}
+	after, err := read(newPort)
+	if err != nil {
+		return err
+	}
+	return validateSSHPortAuthentication(before, after, login == "root")
+}
+
+func applySSHPort(port, prevPort, key string) error {
+	var keyEdits []func(bool) error
+	committed := false
+	finishKeys := func(commit bool) {
+		for i := len(keyEdits) - 1; i >= 0; i-- {
+			if err := keyEdits[i](commit); err != nil {
+				log.Printf("❌ Could not finalize authorized_keys: %v", err)
+			}
+		}
+		keyEdits = nil
+	}
+	defer func() { finishKeys(committed) }()
+	if key == "" {
+		if err := checkSSHPortAuthentication(prevPort, port); err != nil {
+			return fmt.Errorf("cannot confirm SSH authentication on port %s: %w", port, err)
+		}
+	}
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
 	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
 
@@ -392,6 +437,13 @@ func applySSHPort(port, prevPort string) error {
 		}
 	}
 
+	if key != "" {
+		if _, err := prepareSSHKey(key, port, &rb, &keyEdits); err != nil {
+			restoreSSHFiles(&rb)
+			return err
+		}
+	}
+
 	ufwActive := false
 	ufwRuleAdded := false
 	ufwCmd := exec.Command("ufw", "status")
@@ -435,6 +487,7 @@ func applySSHPort(port, prevPort string) error {
 
 	rollback := func(restartNeeded bool) {
 		restored := restoreSSHFiles(&rb)
+		finishKeys(false)
 		if restartNeeded && restored {
 			if err := restart(); err != nil {
 				log.Printf("❌ Failed to restart SSH during rollback: %v\n", err)
@@ -490,10 +543,15 @@ func applySSHPort(port, prevPort string) error {
 	if ufwActive && prevPort != "" && prevPort != port {
 		deleteUFWSSHPort(prevPort)
 	}
+	committed = true
 	return nil
 }
 
 func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
+	return appendAuthorizedKey(homeDir, uid, gid, key, nil)
+}
+
+func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func(bool) error) error {
 	if homeDir == "" || !filepath.IsAbs(homeDir) {
 		return fmt.Errorf("invalid home directory %q", homeDir)
 	}
@@ -552,25 +610,56 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 		return fmt.Errorf("failed to read %s: %w", authPath, err)
 	}
 
+	retained := false
+	defer func() {
+		if !retained {
+			_ = f.Close()
+		}
+	}()
 	if !hasAuthorizedKey(string(authKeys), key) {
 		prefix := ""
 		if len(authKeys) > 0 && !strings.HasSuffix(string(authKeys), "\n") {
 			prefix = "\n"
 		}
-		if _, err := f.WriteString(prefix + key + "\n"); err != nil {
-			_ = f.Close()
+		addition := prefix + key + "\n"
+		if edits != nil {
+			retained = true
+			*edits = append(*edits, func(commit bool) (err error) {
+				defer func() { err = errors.Join(err, f.Close()) }()
+				if commit {
+					return nil
+				}
+				if _, err := f.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				got, err := io.ReadAll(io.LimitReader(f, int64(len(authKeys)+len(addition)+1)))
+				if err != nil {
+					return err
+				}
+				if bytes.Equal(got, authKeys) {
+					return nil
+				}
+				if !bytes.HasPrefix(got, authKeys) || !bytes.HasPrefix([]byte(addition), got[len(authKeys):]) {
+					return fmt.Errorf("%s changed during SSH setup", authPath)
+				}
+				return f.Truncate(int64(len(authKeys)))
+			})
+		}
+		if _, err := f.WriteString(addition); err != nil {
 			return fmt.Errorf("failed to write key to %s: %w", authPath, err)
 		}
 	}
 
 	if err := f.Chmod(0600); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("failed to chmod %s: %w", authPath, err)
 	}
 	if err := f.Chown(uid, gid); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("failed to chown %s: %w", authPath, err)
 	}
+	if retained {
+		return nil
+	}
+	retained = true // The explicit Close below reports any close error.
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("failed to close %s: %w", authPath, err)
 	}
@@ -590,34 +679,18 @@ func checkSSHHome(home, uid string) error {
 	return nil
 }
 
-func setupSSHKey(key, port string) {
+func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error) (bool, error) {
 	key = strings.TrimSpace(key)
 	if !isValidSSHPublicKey(key) {
-		failStep()
-		log.Println(T.InvalidSSHKey)
-		return
+		return false, fmt.Errorf("%s", T.InvalidSSHKey)
 	}
 	check := exec.Command("ssh-keygen", "-lf", "-")
 	check.Stdin = strings.NewReader(key + "\n")
 	if err := check.Run(); err != nil {
-		failStep()
-		log.Printf("❌ OpenSSH public key check failed: %v", err)
-		return
+		return false, fmt.Errorf("OpenSSH public key check failed: %v", err)
 	}
 
-	if _, err := os.Lstat("/root"); os.IsNotExist(err) {
-		if err := os.MkdirAll("/root", 0700); err != nil {
-			failStep()
-			log.Printf("❌ Failed to create /root: %v\n", err)
-			return
-		}
-	}
-	if err := writeAuthorizedKeyToHome("/root", 0, 0, key); err != nil {
-		failStep()
-		log.Printf("❌ Failed to install SSH key for root: %v. Password auth will NOT be disabled!\n", err)
-		return
-	}
-
+	var keyUID, keyGID int
 	hasSudoTarget := false
 	checkUser := "root"
 	checkHome := "/root"
@@ -625,33 +698,48 @@ func setupSSHKey(key, port string) {
 	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
 		u, err := user.Lookup(sudoUser)
 		if err != nil {
-			failStep()
-			log.Printf("❌ Failed to look up SUDO_USER %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
-			return
+			return false, fmt.Errorf("Failed to look up SUDO_USER %q: %v", sudoUser, err)
 		}
 		uid, errU := strconv.Atoi(u.Uid)
 		gid, errG := strconv.Atoi(u.Gid)
 		if errU != nil || errG != nil {
-			failStep()
-			log.Printf("❌ Invalid UID/GID for SUDO_USER %q (%s:%s). Password auth will NOT be disabled!\n", sudoUser, u.Uid, u.Gid)
-			return
+			return false, fmt.Errorf("Invalid UID/GID for SUDO_USER %q (%s:%s)", sudoUser, u.Uid, u.Gid)
 		}
-		if err := writeAuthorizedKeyToHome(u.HomeDir, uid, gid, key); err != nil {
-			failStep()
-			log.Printf("❌ Failed to install SSH key for sudo user %q: %v. Password auth will NOT be disabled!\n", sudoUser, err)
-			return
-		}
+		keyUID, keyGID = uid, gid
 		hasSudoTarget = true
 		checkUser = sudoUser
 		checkHome = u.HomeDir
 		checkUID = u.Uid
 	}
 
+	install := func() (bool, error) {
+		if _, err := os.Lstat("/root"); os.IsNotExist(err) {
+			if err := os.MkdirAll("/root", 0700); err != nil {
+				return false, fmt.Errorf("Failed to create /root: %w", err)
+			}
+		}
+		if err := appendAuthorizedKey("/root", 0, 0, key, edits); err != nil {
+			return false, fmt.Errorf("Failed to install SSH key for root: %v", err)
+		}
+		if hasSudoTarget {
+			if err := appendAuthorizedKey(checkHome, keyUID, keyGID, key, edits); err != nil {
+				return false, fmt.Errorf("install key for %s: %w", checkUser, err)
+			}
+		}
+		return true, nil
+	}
+
 	spec, err := sshConnectionSpec(checkUser, port, os.Getenv("SSH_CONNECTION"))
 	if err != nil {
+		if edits != nil {
+			return false, err
+		}
+		if _, installErr := install(); installErr != nil {
+			return false, installErr
+		}
 		warnStep()
 		log.Printf("⚠️ Key installed, keeping current authentication settings: %v", err)
-		return
+		return false, nil
 	}
 
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
@@ -660,26 +748,16 @@ func setupSSHKey(key, port string) {
 	dropinPath := "/etc/ssh/sshd_config.d/00-disable-passwords.conf"
 	legacyDropinPath := "/etc/ssh/sshd_config.d/99-disable-passwords.conf"
 
-	var rb fileRollback
-
 	if useDropIn {
 		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
-			failStep()
-			log.Printf("⚠️ Failed to create /etc/ssh/sshd_config.d: %v\n", err)
-			return
+			return false, fmt.Errorf("Failed to create /etc/ssh/sshd_config.d: %v", err)
 		}
 		dropinCfg := "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
 		if err := rb.WriteFile(dropinPath, []byte(dropinCfg), 0644); err != nil {
-			failStep()
-			restoreSSHFiles(&rb)
-			log.Printf("⚠️ Failed to write %s: %v\n", dropinPath, err)
-			return
+			return false, fmt.Errorf("Failed to write %s: %v", dropinPath, err)
 		}
 		if err := rb.Remove(legacyDropinPath); err != nil {
-			failStep()
-			restoreSSHFiles(&rb)
-			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
-			return
+			return false, fmt.Errorf("Failed to remove %s: %v", legacyDropinPath, err)
 		}
 		if dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
 			for _, p := range dropIns {
@@ -689,10 +767,7 @@ func setupSSHKey(key, port string) {
 				if dData, err := os.ReadFile(p); err == nil {
 					if updatedDropIn, changed := commentWeakSSHDAuthDirectives(string(dData)); changed {
 						if err := rb.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
-							failStep()
-							restoreSSHFiles(&rb)
-							log.Printf("⚠️ Failed to update %s: %v\n", p, err)
-							return
+							return false, fmt.Errorf("Failed to update %s: %v", p, err)
 						}
 					}
 				}
@@ -700,16 +775,10 @@ func setupSSHKey(key, port string) {
 		}
 	} else {
 		if err := rb.Remove(dropinPath); err != nil {
-			failStep()
-			restoreSSHFiles(&rb)
-			log.Printf("⚠️ Failed to remove %s: %v\n", dropinPath, err)
-			return
+			return false, fmt.Errorf("Failed to remove %s: %v", dropinPath, err)
 		}
 		if err := rb.Remove(legacyDropinPath); err != nil {
-			failStep()
-			restoreSSHFiles(&rb)
-			log.Printf("⚠️ Failed to remove %s: %v\n", legacyDropinPath, err)
-			return
+			return false, fmt.Errorf("Failed to remove %s: %v", legacyDropinPath, err)
 		}
 	}
 
@@ -721,10 +790,7 @@ func setupSSHKey(key, port string) {
 			newCfg := updateLegacySSHDPasswordAuth(cfgStr, true)
 			if newCfg != cfgStr {
 				if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
-					failStep()
-					restoreSSHFiles(&rb)
-					log.Printf("⚠️ Failed to write /etc/ssh/sshd_config: %v\n", err)
-					return
+					return false, fmt.Errorf("Failed to write /etc/ssh/sshd_config: %v", err)
 				}
 			}
 		}
@@ -737,62 +803,54 @@ func setupSSHKey(key, port string) {
 		if useDropIn {
 			dropinCfgFallback := "PubkeyAuthentication yes\nPasswordAuthentication no\nChallengeResponseAuthentication no\n"
 			if err := rb.WriteFile(dropinPath, []byte(dropinCfgFallback), 0644); err != nil {
-				failStep()
-				restoreSSHFiles(&rb)
-				log.Printf("⚠️ Failed to rewrite %s: %v\n", dropinPath, err)
-				return
+				return false, fmt.Errorf("Failed to rewrite %s: %v", dropinPath, err)
 			}
 		}
 		if needMainCfgUpdate {
 			fallbackMain := updateLegacySSHDPasswordAuth(string(prevMainCfg), false)
 			if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(fallbackMain), 0644); err != nil {
-				failStep()
-				restoreSSHFiles(&rb)
-				log.Printf("⚠️ Failed to rewrite /etc/ssh/sshd_config: %v\n", err)
-				return
+				return false, fmt.Errorf("Failed to rewrite /etc/ssh/sshd_config: %v", err)
 			}
 		}
 		out, valErr = exec.Command("sshd", "-t").CombinedOutput()
 	}
 
 	if valErr != nil {
-		failStep()
-		restoreSSHFiles(&rb)
-		log.Printf("❌ sshd -t failed, reverting changes: %v (%s)\n", valErr, strings.TrimSpace(string(out)))
-		return
+		return false, fmt.Errorf("sshd -t failed, reverting changes: %v (%s)", valErr, strings.TrimSpace(string(out)))
 	}
 
 	outT, err := runSSHDTestDump(spec)
 	if err != nil {
-		failStep()
-		restoreSSHFiles(&rb)
-		log.Printf("⚠️ Keeping password authentication enabled because sshd -T failed: %v\n", err)
-		return
+		return false, fmt.Errorf("cannot confirm SSH authentication: %w", err)
 	}
 	if hasOutputLine(string(outT), "strictmodes yes") {
 		if err := checkSSHHome(checkHome, checkUID); err != nil {
-			failStep()
-			restoreSSHFiles(&rb)
-			log.Printf("⚠️ Reverting authentication changes: %v", err)
-			return
+			return false, fmt.Errorf("Reverting authentication changes: %v", err)
 		}
 	}
 	if err := validateEffectiveSSHDKeyAuth(string(outT), hasSudoTarget); err != nil {
-		failStep()
-		restoreSSHFiles(&rb)
-		log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
-		return
+		return false, fmt.Errorf("cannot confirm SSH authentication: %v", err)
 	}
 	if err := validateSSHKeyPolicy(string(outT), key); err != nil {
-		failStep()
-		restoreSSHFiles(&rb)
-		log.Printf("⚠️ Reverting authentication changes: %v", err)
-		return
+		return false, fmt.Errorf("Reverting authentication changes: %v", err)
 	}
 	if err := validateEffectiveSSHDKeyFile(string(outT), checkHome, checkUser, checkUID); err != nil {
+		return false, fmt.Errorf("key path for %s is not effective: %w", checkUser, err)
+	}
+
+	return install()
+}
+
+func setupSSHKey(key, port string) {
+	var rb fileRollback
+	configured, err := prepareSSHKey(key, port, &rb, nil)
+	if err != nil {
 		failStep()
 		restoreSSHFiles(&rb)
-		log.Printf("⚠️ Keeping password authentication enabled because key path for %s is not effective: %v\n", checkUser, err)
+		log.Printf("⚠️ SSH key setup failed: %v", err)
+		return
+	}
+	if !configured {
 		return
 	}
 
@@ -825,7 +883,7 @@ func setupSSHKey(key, port string) {
 	}
 }
 
-func disableSSHSocket() {
+func disableSSHSocket(preservedPort string) {
 	socketExists := exec.Command("systemctl", "cat", "ssh.socket").Run() == nil
 	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
 	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
@@ -834,8 +892,6 @@ func disableSSHSocket() {
 	wasEnabled := enState == "enabled" || enState == "enabled-runtime"
 	sshWasActive := isServiceActive("ssh")
 	sshdWasActive := !sshWasActive && isServiceActive("sshd")
-
-	preservedPort := getCurrentSSHPort()
 
 	// Keep socket drop-ins intact for a future re-enable or a rollback.
 	rollbackSocket := func() {
@@ -879,7 +935,7 @@ func disableSSHSocket() {
 	}
 
 	if preservedPort != "" && getCurrentSSHPort() != preservedPort {
-		if err := applySSHPort(preservedPort, ""); err != nil {
+		if err := applySSHPort(preservedPort, preservedPort, ""); err != nil {
 			log.Printf("⚠️ Failed to preserve SSH port %s in sshd_config, rolling back ssh.socket: %v\n", preservedPort, err)
 			rollbackSocket()
 			failStep()

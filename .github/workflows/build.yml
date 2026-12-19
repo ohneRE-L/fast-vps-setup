@@ -77,6 +77,15 @@ jobs:
           sudo sshd -T | grep -Fx 'port 22'
           sudo rm /etc/ssh/sshd_config.d/01-test-bind.conf
 
+          # The live session port takes precedence over the Port directive.
+          rc=0
+          printf '\nMatch LocalPort 2200\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config.d/01-test-session-port.conf
+          printf '2\n2\n%s\n' "$REJECTED_KEY" |
+            sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 2200" ./setup_server > "$RUNNER_TEMP/session-port.log" || rc=$?
+          test "$rc" = 1
+          grep -Fx '📡 SSH Port: 2200' "$RUNNER_TEMP/session-port.log"
+          sudo rm /etc/ssh/sshd_config.d/01-test-session-port.conf
+
           # Match rules for the remote address must prevent disabling passwords.
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
           printf '\nMatch Address 192.0.2.40 LocalPort 2200\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
@@ -93,8 +102,43 @@ jobs:
           test "$rc" = 1
           sudo sshd -T | grep -Fx 'passwordauthentication yes'
           sudo rm /etc/ssh/sshd_config.d/01-test-key-policy.conf
+
+          # Neither port-only nor combined setup may move SSH to a port with no login.
+          sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
+          printf '\nMatch LocalPort 2222\n    PubkeyAuthentication no\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n' |
+            sudo tee -a /etc/ssh/sshd_config
+          for selection in 1 1,2; do
+            rc=0
+            printf '2\n%s\n2222\n%s\n' "$selection" "$REJECTED_KEY" |
+              sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/port-rollback.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/port-rollback.log"
+            test "$rc" = 1
+            grep -Fx '📡 SSH Port: 22' "$RUNNER_TEMP/port-rollback.log"
+            old_config=$(sudo sshd -T -C "user=$(id -un),host=127.0.0.1,addr=127.0.0.1,laddr=127.0.0.1,lport=22")
+            grep -Fx 'port 22' <<< "$old_config"
+            grep -Fx 'passwordauthentication yes' <<< "$old_config"
+            test -z "$(sudo ss -H -tln '( sport = :2222 )')"
+          done
+          sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
           if sudo grep -qF "$TEST_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys; then
             echo "ERROR: the success test key was already installed"
+            exit 1
+          fi
+
+          # An operational failure after preparing the key must roll back both changes.
+          mkdir "$RUNNER_TEMP/mock-bin"
+          printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/mock-bin/ufw"
+          chmod +x "$RUNNER_TEMP/mock-bin/ufw"
+          rc=0
+          printf '2\n1,2\n2222\n%s\n' "$REJECTED_KEY" |
+            sudo env PATH="$RUNNER_TEMP/mock-bin:$PATH" SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/ufw-rollback.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/ufw-rollback.log"
+          test "$rc" = 1
+          grep -F 'cannot check UFW status' "$RUNNER_TEMP/ufw-rollback.log"
+          sudo sshd -T | grep -Fx 'port 22'
+          sudo sshd -T | grep -Fx 'passwordauthentication yes'
+          if sudo grep -qF "$REJECTED_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys; then
+            echo "ERROR: a key from the failed operation is still authorized"
             exit 1
           fi
 

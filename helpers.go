@@ -318,6 +318,50 @@ func parseSSHPortFromConfig(cfg string) string {
 	return ""
 }
 
+func validateSSHPortAuthentication(before, after string, root bool) error {
+	settings := func(dump string) map[string]string {
+		values := make(map[string]string)
+		for _, line := range strings.Split(dump, "\n") {
+			name, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+			if ok {
+				values[name] = strings.TrimSpace(value)
+			}
+		}
+		return values
+	}
+	old, next := settings(before), settings(after)
+	// Without the client's credentials, preserve the effective login policy
+	// of the old port instead of guessing which authentication method it uses.
+	for _, name := range []string{
+		"pubkeyauthentication", "passwordauthentication", "kbdinteractiveauthentication",
+		"challengeresponseauthentication", "authenticationmethods", "permitrootlogin",
+		"pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes", "requiredrsasize",
+		"authorizedkeysfile", "authorizedkeyscommand", "authorizedkeyscommanduser",
+		"allowusers", "denyusers", "allowgroups", "denygroups", "revokedkeys",
+		"trustedusercakeys", "authorizedprincipalsfile", "authorizedprincipalscommand",
+		"authorizedprincipalscommanduser", "pubkeyauthoptions", "strictmodes",
+		"hostbasedauthentication", "gssapiauthentication", "kerberosauthentication",
+		"forcecommand", "chrootdirectory", "usepam",
+	} {
+		if old[name] != next[name] {
+			return fmt.Errorf("%s differs between the old and new SSH ports", name)
+		}
+	}
+	if root && next["permitrootlogin"] == "no" {
+		return fmt.Errorf("root login is disabled")
+	}
+	for _, name := range []string{
+		"pubkeyauthentication", "passwordauthentication", "kbdinteractiveauthentication",
+		"challengeresponseauthentication", "hostbasedauthentication", "gssapiauthentication",
+		"kerberosauthentication",
+	} {
+		if next[name] == "yes" {
+			return nil
+		}
+	}
+	return fmt.Errorf("no enabled SSH login method found")
+}
+
 func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
 	if strings.TrimSpace(sshdTOutput) == "" {
 		return fmt.Errorf("empty sshd -T output")

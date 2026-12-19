@@ -143,7 +143,12 @@ func TestLinuxWriteAuthorizedKeyToHome(t *testing.T) {
 }
 
 func TestSSHConnectionSpec(t *testing.T) {
-	spec, err := sshConnectionSpec("admin", "2222", "2001:db8::1 50000 2001:db8::2 22")
+	session := "192.0.2.40 42000 127.0.0.1 2222"
+	spec, err := sshConnectionSpec("admin", "", session)
+	if err != nil || !strings.HasSuffix(spec, ",lport=2222") {
+		t.Fatalf("expected session port: %q, %v", spec, err)
+	}
+	spec, err = sshConnectionSpec("admin", "2222", "2001:db8::1 50000 2001:db8::2 22")
 	if err != nil || spec != "user=admin,host=2001:db8::1,addr=2001:db8::1,laddr=2001:db8::2,lport=2222" {
 		t.Fatalf("unexpected connection spec %q: %v", spec, err)
 	}
@@ -173,14 +178,40 @@ func TestSSHListeners(t *testing.T) {
 
 func TestSSHSocketConfig(t *testing.T) {
 	dump := "port 2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:2222\n"
-	got, err := sshSocketConfig(dump, "2222")
-	want := "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=[::]:2222\nListenStream=0.0.0.0:2222\n"
+	current, err := sshSocketAddresses("[::]:22 (Stream)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sshSocketConfig(dump, "2222", current, true)
+	want := "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=0.0.0.0:2222\nListenStream=[::]:2222\n"
 	if err != nil || got != want {
 		t.Fatalf("dual stack: %q, %v", got, err)
 	}
-	got, err = sshSocketConfig("port 2222\nlistenaddress 192.0.2.1:2222", "2222")
-	if err != nil || !strings.HasSuffix(got, "ListenStream=192.0.2.1:2222\n") || strings.Contains(got, "[::]") {
-		t.Fatalf("specific address: %q, %v", got, err)
+	loopback := []string{"127.0.0.1:22"}
+	got, err = sshSocketConfig(dump, "2222", loopback, false)
+	if err != nil || got != "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=127.0.0.1:2222\n" {
+		t.Fatalf("loopback socket: %q, %v", got, err)
+	}
+	if _, err := sshSocketConfig("port 2222\nlistenaddress 192.0.2.1:2222", "2222", loopback, false); err == nil {
+		t.Fatal("accepted conflicting listener addresses")
+	}
+}
+
+func TestUFWSSHRuleFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	trace := filepath.Join(dir, "calls")
+	t.Setenv("TRACE", trace)
+	script := "#!/bin/sh\necho \"$*\" >> \"$TRACE\"\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "ufw"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := allowSSHPort("2222"); err == nil {
+		t.Fatal("expected failure when both priority rule commands fail")
+	}
+	got, err := os.ReadFile(trace)
+	if err != nil || string(got) != "prepend allow 2222/tcp comment SSH\ninsert 1 allow 2222/tcp comment SSH\n" {
+		t.Fatalf("unexpected firewall commands: %q, %v", got, err)
 	}
 }
 

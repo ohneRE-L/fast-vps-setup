@@ -64,7 +64,10 @@ jobs:
 
           # Generate a test ED25519 key
           rm -f /tmp/test_key /tmp/test_key.pub
-          TEST_KEY=$(ssh-keygen -q -N "" -t ed25519 -f /tmp/test_key && cat /tmp/test_key.pub)
+          ssh-keygen -q -N "" -t ed25519 -f /tmp/test_key
+          ssh-keygen -q -N "" -t ed25519 -f "$RUNNER_TEMP/rejected_key"
+          TEST_KEY=$(cat /tmp/test_key.pub)
+          REJECTED_KEY=$(cat "$RUNNER_TEMP/rejected_key.pub")
 
           # A fixed ListenAddress must prevent a conflicting change before any restart.
           echo 'ListenAddress 0.0.0.0:22' | sudo tee /etc/ssh/sshd_config.d/01-test-bind.conf
@@ -76,15 +79,44 @@ jobs:
 
           # Match rules for the remote address must prevent disabling passwords.
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
-          printf '\nMatch Address 192.0.2.40 LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
+          printf '\nMatch Address 192.0.2.40 LocalPort 2200\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
           rc=0
-          printf "2\n2\n%s\n" "$TEST_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 22" ./setup_server || rc=$?
+          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 2200" ./setup_server || rc=$?
           test "$rc" = 1
-          sudo sshd -T -C "user=$(id -un),host=192.0.2.40,addr=192.0.2.40,laddr=127.0.0.1,lport=22" | grep -Fx 'passwordauthentication yes'
+          sudo sshd -T -C "user=$(id -un),host=192.0.2.40,addr=192.0.2.40,laddr=127.0.0.1,lport=2200" | grep -Fx 'passwordauthentication yes'
           sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
+
+          # A valid Ed25519 key must not disable passwords under an ECDSA-only policy.
+          echo 'PubkeyAcceptedAlgorithms ecdsa-sha2-nistp256' | sudo tee /etc/ssh/sshd_config.d/01-test-key-policy.conf
+          rc=0
+          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server || rc=$?
+          test "$rc" = 1
+          sudo sshd -T | grep -Fx 'passwordauthentication yes'
+          sudo rm /etc/ssh/sshd_config.d/01-test-key-policy.conf
+          if sudo grep -qF "$TEST_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys; then
+            echo "ERROR: the success test key was already installed"
+            exit 1
+          fi
+
+          # A socket-specific loopback binding must survive the port change.
+          if sudo systemctl is-active --quiet ssh.socket; then
+            sudo mkdir -p /etc/systemd/system/ssh.socket.d
+            printf '[Socket]\nListenStream=\nListenStream=127.0.0.1:22\n' |
+              sudo tee /etc/systemd/system/ssh.socket.d/90-test-loopback.conf
+            sudo systemctl daemon-reload
+            if sudo systemctl is-active --quiet ssh.service; then
+              sudo systemctl restart ssh.socket ssh.service
+            else
+              sudo systemctl restart ssh.socket
+            fi
+            sudo systemctl show -p Listen --value ssh.socket | grep -Fx '127.0.0.1:22 (Stream)'
+          fi
 
           # Simulate the original connection on port 22, then test the new port.
           printf "2\n1,2\n2222\n%s\n" "$TEST_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server
+          if sudo test -f /etc/systemd/system/ssh.socket.d/90-test-loopback.conf; then
+            sudo systemctl show -p Listen --value ssh.socket | grep -Fx '127.0.0.1:2222 (Stream)'
+          fi
 
           # Authenticate as the actual sudo user with the newly installed key.
           awk '{print "[127.0.0.1]:2222", $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$RUNNER_TEMP/known_hosts"

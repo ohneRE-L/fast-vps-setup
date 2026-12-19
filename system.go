@@ -448,7 +448,7 @@ func allowSSHPort(port string) error {
 	if err := exec.Command("ufw", "prepend", "allow", port+"/tcp", "comment", "SSH").Run(); err == nil {
 		return nil
 	}
-	return run("ufw", "allow", port+"/tcp", "comment", "SSH")
+	return run("ufw", "insert", "1", "allow", port+"/tcp", "comment", "SSH")
 }
 
 func configureUFW(sshPort, prevSSHPort string, allow3xUI, allowTelemt bool) bool {

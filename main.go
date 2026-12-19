@@ -343,14 +343,18 @@ func main() {
 	}
 
 	portChanged := false
+	authPort := ""
+	sshPortUncertain := false
 	if changeSSHPortChoice {
 		beginStep(T.MenuOptions[0])
 		fmt.Println("\n" + T.SSHChange + sshPort)
 		if err := applySSHPort(sshPort, initialSSHPort); err != nil {
+			sshPortUncertain = true
 			failStep()
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
 			sshPort = getCurrentSSHPort()
 		} else {
+			authPort = sshPort
 			portChanged = sshPort != initialSSHPort
 		}
 	}
@@ -359,13 +363,21 @@ func main() {
 		beginStep(T.MenuOptions[9])
 		fmt.Println("\n" + T.DisablingSocket)
 		disableSSHSocket()
+		if results[len(results)-1].status == stepFailed {
+			sshPortUncertain = true
+		}
 		sshPort = getCurrentSSHPort()
 	}
 
 	if setupSSHKeyChoice {
 		beginStep(T.MenuOptions[1])
 		fmt.Println("\n" + T.InstallingSSHKey)
-		setupSSHKey(sshKey, sshPort)
+		if sshPortUncertain {
+			warnStep()
+			log.Print("⚠️ Skipping SSH authentication changes after failed port change")
+		} else {
+			setupSSHKey(sshKey, authPort)
+		}
 	}
 
 	if setupDNSChoice {

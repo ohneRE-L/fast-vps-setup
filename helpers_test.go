@@ -518,6 +518,30 @@ func TestValidateEffectiveSSHDKeyFile(t *testing.T) {
 	}
 }
 
+func TestSSHKeyPolicy(t *testing.T) {
+	ed25519 := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "", encodeSSHWireFields(make([]byte, 32)))
+	modulus := make([]byte, 257)
+	modulus[1], modulus[256] = 0x80, 1
+	rsa := makeWireSSHKey("ssh-rsa", "ssh-rsa", "", encodeSSHWireFields([]byte{1, 0, 1}, modulus))
+	for _, test := range []struct {
+		name, key, policy string
+		valid             bool
+	}{
+		{"ed25519 allowed", ed25519, "pubkeyacceptedalgorithms ssh-ed25519", true},
+		{"ed25519 excluded", ed25519, "pubkeyacceptedalgorithms ecdsa-sha2-nistp256", false},
+		{"missing policy", ed25519, "", false},
+		{"RSA SHA-2", rsa, "pubkeyacceptedalgorithms rsa-sha2-256\nrequiredrsasize 2048", true},
+		{"RSA too short", rsa, "pubkeyacceptedalgorithms rsa-sha2-512\nrequiredrsasize 3072", false},
+		{"unverified account restriction", ed25519, "pubkeyacceptedalgorithms ssh-ed25519\ndenyusers admin", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateSSHKeyPolicy(test.policy, test.key); (err == nil) != test.valid {
+				t.Fatalf("unexpected result: %v", err)
+			}
+		})
+	}
+}
+
 func TestIsValidSSHPublicKey(t *testing.T) {
 	const validEd25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFrF7UYEHWaEuRCBHasSmSLUQUP/4k0dm8gRJqSO/Ik user@host"
 	const validRSA = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCjz2PKvwmV0b3Y/3S9VekTh/kJ70zuczEc+9+PrpZLmOyMiW7hGEK1pS6z6/ErJXZ7EUDNdAUy/6Oz0usDkMMTyzraNqKRjueeczAyPLY98MaE26tcZcf4y261cMNx9cD33mIaCCtvLU0J7zaQDEuKp/0+7m27JGYWwb14z06leUdpvUWLZo/eoEIf0gFFLNCHSU4j5LlFtFLY2y8+0wjYdDXkwDjScYt/O8dBsSIriV73VtUq3CMRMuVZIzkAlbzZNeIExF8ASP7UoqMOS3TSE3BnslU3rna4Nz0B0MYsDp0zRKovh6x351xbE19CSewCmnzBdNFDuwuFEMX+zwa1"

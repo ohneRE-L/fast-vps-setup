@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -22,11 +23,33 @@ import (
 func sshConnectionSpec(user, port, connection string) (string, error) {
 	fields := strings.Fields(connection)
 	if len(fields) != 4 || net.ParseIP(fields[0]) == nil || net.ParseIP(fields[2]) == nil ||
-		!isValidPort(fields[1]) || !isValidPort(fields[3]) || !isValidPort(port) || strings.ContainsAny(user, ",=") {
+		!isValidPort(fields[1]) || !isValidPort(fields[3]) || strings.ContainsAny(user, ",=") {
 		return "", fmt.Errorf("missing or invalid SSH_CONNECTION or target port")
+	}
+	if port == "" {
+		port = fields[3]
+	}
+	if !isValidPort(port) {
+		return "", fmt.Errorf("invalid target SSH port")
 	}
 	// The current session still reports the old port after a port change.
 	return fmt.Sprintf("user=%s,host=%s,addr=%s,laddr=%s,lport=%s", user, fields[0], fields[0], fields[2], port), nil
+}
+
+// These callers inspect global listener directives. Supply a complete context
+// so OpenSSH can also evaluate any unrelated Match clauses.
+func sshListenerDump(port string) ([]byte, error) {
+	spec, err := sshConnectionSpec("root", port, os.Getenv("SSH_CONNECTION"))
+	if err != nil {
+		if port == "" {
+			port = "22"
+		}
+		spec, err = sshConnectionSpec("root", port, "127.0.0.1 49152 127.0.0.1 22")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return runSSHDTestDump(spec)
 }
 
 func runSSHDTestDump(spec string) ([]byte, error) {
@@ -68,24 +91,105 @@ func validateSSHListeners(dump, port string) error {
 	return nil
 }
 
-// A bare ListenStream port can be IPv6-only. Preserve the addresses chosen
-// by sshd, with separate sockets for the IPv4 and IPv6 wildcards.
-func sshSocketConfig(dump, port string) (string, error) {
-	if err := validateSSHListeners(dump, port); err != nil {
-		return "", err
+func sshSocketAddresses(listen string) ([]string, error) {
+	fields := strings.Fields(listen)
+	if len(fields) == 0 || len(fields)%2 != 0 {
+		return nil, fmt.Errorf("cannot determine effective ssh.socket addresses")
+	}
+	var addresses []string
+	for i := 0; i < len(fields); i += 2 {
+		host, port, err := net.SplitHostPort(fields[i])
+		ip, ipErr := netip.ParseAddr(host)
+		if fields[i+1] != "(Stream)" || err != nil || ipErr != nil || !isValidPort(port) {
+			return nil, fmt.Errorf("unsupported ssh.socket listener %q", fields[i])
+		}
+		addresses = append(addresses, net.JoinHostPort(ip.String(), port))
+	}
+	return addresses, nil
+}
+
+func sshSocketConfig(dump, port string, addresses []string, dualStack bool) (string, error) {
+	allowed := make(map[string]bool)
+	for _, line := range strings.Split(dump, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "listenaddress" {
+			host, _, err := net.SplitHostPort(fields[1])
+			if err == nil {
+				allowed[host] = true
+			}
+		}
 	}
 	var config strings.Builder
 	config.WriteString("[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\n")
 	seen := make(map[string]bool)
-	for _, line := range strings.Split(dump, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || !strings.EqualFold(fields[0], "listenaddress") || seen[fields[1]] {
+	var hosts []string
+	for _, address := range addresses {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return "", err
+		}
+		hosts = append(hosts, host)
+		if host == "::" && dualStack {
+			hosts = append(hosts, "0.0.0.0")
+		}
+	}
+	sort.Strings(hosts)
+	for _, host := range hosts {
+		if seen[host] {
 			continue
 		}
-		seen[fields[1]] = true
-		fmt.Fprintf(&config, "ListenStream=%s\n", strings.ReplaceAll(fields[1], "%", "%%"))
+		seen[host] = true
+		wildcard := "0.0.0.0"
+		if strings.Contains(host, ":") {
+			wildcard = "::"
+		}
+		if !allowed[host] && !allowed[wildcard] {
+			return "", fmt.Errorf("ssh.socket address %s conflicts with sshd ListenAddress", host)
+		}
+		listener := net.JoinHostPort(host, port)
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
+			listener = net.JoinHostPort(ip.WithZone("").String(), port) + "%" + ip.Zone()
+		}
+		fmt.Fprintf(&config, "ListenStream=%s\n", strings.ReplaceAll(listener, "%", "%%"))
 	}
 	return config.String(), nil
+}
+
+func currentSSHSocketConfig(dump, port string) (string, error) {
+	listen, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output()
+	if err != nil {
+		return "", fmt.Errorf("read ssh.socket listeners: %w", err)
+	}
+	addresses, err := sshSocketAddresses(string(listen))
+	if err != nil {
+		return "", err
+	}
+	dualStack := false
+	for _, address := range addresses {
+		host, _, _ := net.SplitHostPort(address)
+		if host != "::" {
+			continue
+		}
+		bindMode, err := exec.Command("systemctl", "show", "-p", "BindIPv6Only", "--value", "ssh.socket").Output()
+		if err != nil {
+			return "", fmt.Errorf("read ssh.socket BindIPv6Only: %w", err)
+		}
+		switch strings.TrimSpace(string(bindMode)) {
+		case "both":
+			dualStack = true
+		case "ipv6-only":
+		case "default":
+			mode, err := os.ReadFile("/proc/sys/net/ipv6/bindv6only")
+			if err != nil {
+				return "", err
+			}
+			dualStack = strings.TrimSpace(string(mode)) == "0"
+		default:
+			return "", fmt.Errorf("unknown ssh.socket BindIPv6Only setting")
+		}
+		break
+	}
+	return sshSocketConfig(dump, port, addresses, dualStack)
 }
 
 func checkSSHBanner(address string) error {
@@ -167,7 +271,7 @@ func getCurrentSSHPort() string {
 		}
 	}
 
-	if out, err := runSSHDTestDump(""); err == nil {
+	if out, err := sshListenerDump(""); err == nil {
 		if port := parseSSHPortFromConfig(string(out)); port != "" {
 			return port
 		}
@@ -266,15 +370,26 @@ func applySSHPort(port, prevPort string) error {
 		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -t failed, reverting changes: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	outT, err := runSSHDTestDump("")
+	outT, err := sshListenerDump(port)
 	if err != nil {
 		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -T verification failed, reverting changes: %w", err)
 	}
-	socketConfig, err := sshSocketConfig(string(outT), port)
-	if err != nil {
+	if err := validateSSHListeners(string(outT), port); err != nil {
 		restoreSSHFiles(&rb)
 		return err
+	}
+
+	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
+	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
+	socket := isSSHSocketActive(string(outActive), string(outEnabled))
+	var socketConfig string
+	if socket {
+		socketConfig, err = currentSSHSocketConfig(string(outT), port)
+		if err != nil {
+			restoreSSHFiles(&rb)
+			return err
+		}
 	}
 
 	ufwActive := false
@@ -295,9 +410,6 @@ func applySSHPort(port, prevPort string) error {
 		ufwRuleAdded = !ufwHasAllowPortTCP(string(status), port)
 	}
 
-	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
-	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
-	socket := isSSHSocketActive(string(outActive), string(outEnabled))
 	activeUnit := ""
 	if socket {
 		if isServiceActive("ssh") {
@@ -357,7 +469,15 @@ func applySSHPort(port, prevPort string) error {
 	}
 	if socket {
 		listen, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output()
-		if err != nil || parseSSHSocketListenPort(string(listen)) != port || !isServiceActive("ssh.socket") {
+		effective, parseErr := sshSocketAddresses(string(listen))
+		effectiveConfig, configErr := sshSocketConfig(string(outT), port, effective, false)
+		validPorts := true
+		for _, address := range effective {
+			_, actualPort, _ := net.SplitHostPort(address)
+			validPorts = validPorts && actualPort == port
+		}
+		if err != nil || parseErr != nil || configErr != nil || !validPorts ||
+			effectiveConfig != socketConfig || !isServiceActive("ssh.socket") {
 			rollback(true)
 			return fmt.Errorf("ssh.socket did not confirm port %s", port)
 		}
@@ -661,6 +781,12 @@ func setupSSHKey(key, port string) {
 		failStep()
 		restoreSSHFiles(&rb)
 		log.Printf("⚠️ Keeping password authentication enabled to prevent lockout: %v\n", err)
+		return
+	}
+	if err := validateSSHKeyPolicy(string(outT), key); err != nil {
+		failStep()
+		restoreSSHFiles(&rb)
+		log.Printf("⚠️ Reverting authentication changes: %v", err)
 		return
 	}
 	if err := validateEffectiveSSHDKeyFile(string(outT), checkHome, checkUser, checkUID); err != nil {

@@ -364,6 +364,54 @@ func validateEffectiveSSHDKeyAuth(sshdTOutput string, hasSudoUser bool) error {
 	return nil
 }
 
+func validateSSHKeyPolicy(dump, key string) error {
+	if !isValidSSHPublicKey(key) {
+		return fmt.Errorf("invalid SSH public key")
+	}
+	keyFields := strings.Fields(key)
+	keyType := keyFields[0]
+	algorithms := []string{keyType}
+	var rsaBits int
+	if keyType == "ssh-rsa" {
+		algorithms = []string{"rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"}
+		wire, _ := base64.StdEncoding.DecodeString(keyFields[1])
+		_, body, _ := readSSHWireBytes(wire)
+		_, body, _ = readSSHWireBytes(body)
+		modulus, _, _ := readSSHWireBytes(body)
+		rsaBits = new(big.Int).SetBytes(modulus).BitLen()
+	}
+
+	accepted := false
+	for _, line := range strings.Split(dump, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes":
+			configured := strings.Split(fields[1], ",")
+			for _, algorithm := range algorithms {
+				accepted = accepted || slices.Contains(configured, algorithm)
+			}
+		case "requiredrsasize":
+			if keyType == "ssh-rsa" {
+				minimum, err := strconv.Atoi(fields[1])
+				if err != nil || minimum <= 0 || rsaBits < minimum {
+					return fmt.Errorf("RSA key size %d does not satisfy RequiredRSASize %s", rsaBits, fields[1])
+				}
+			}
+		case "allowusers", "denyusers", "allowgroups", "denygroups", "revokedkeys":
+			if fields[1] != "none" || fields[0] != "revokedkeys" {
+				return fmt.Errorf("cannot confirm key login under SSH policy %s", fields[0])
+			}
+		}
+	}
+	if !accepted {
+		return fmt.Errorf("effective PubkeyAcceptedAlgorithms does not permit the %s key", keyType)
+	}
+	return nil
+}
+
 func expandSSHDAuthorizedKeysPath(pattern, homeDir, username, uidStr string) string {
 	var b strings.Builder
 	for i := 0; i < len(pattern); i++ {

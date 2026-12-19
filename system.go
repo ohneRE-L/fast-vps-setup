@@ -694,6 +694,12 @@ func setupPanel(user, pass, path string, public bool) (saved bool, err error) {
 	fmt.Println("\n" + T.Finalizing)
 	saved, err = finalConfig(user, pass, path, public)
 	if err != nil {
+		if !public && release != nil {
+			if restoreErr := enforcePanelPrivate(); restoreErr != nil {
+				log.Printf("⚠️ Could not confirm 3x-ui private listenIP 127.0.0.1 (%v); keeping systemd start hold in place\n", restoreErr)
+				release = nil
+			}
+		}
 		return saved, err
 	}
 	if release != nil {
@@ -704,6 +710,24 @@ func setupPanel(user, pass, path string, public bool) (saved bool, err error) {
 		}
 	}
 	return saved, restartPanel()
+}
+
+func enforcePanelPrivate() error {
+	const binary = "/usr/local/x-ui/x-ui"
+	if !fileExists(binary) {
+		return fmt.Errorf("%s not found", binary)
+	}
+	if out, err := exec.Command(binary, "setting", "-listenIP", "127.0.0.1").CombinedOutput(); err != nil {
+		return fmt.Errorf("set listenIP 127.0.0.1: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	settings, err := exec.Command(binary, "setting", "-show", "-getListen").Output()
+	if err != nil {
+		return fmt.Errorf("read x-ui settings: %w", err)
+	}
+	if !hasOutputLine(string(settings), "listenIP: 127.0.0.1") {
+		return fmt.Errorf("x-ui did not confirm listenIP: 127.0.0.1")
+	}
+	return nil
 }
 
 func install3xUIOfficial() error {
@@ -894,10 +918,17 @@ func installFail2Ban(sshPort string) {
 		log.Printf("⚠️ Failed to create /etc/fail2ban/jail.d: %v\n", err)
 		return
 	}
-	jailConfig := fmt.Sprintf("[sshd]\nenabled = true\nbackend = systemd\nport = %s\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n", sshPort)
-	if err := os.WriteFile("/etc/fail2ban/jail.d/sshd.local", []byte(jailConfig), 0644); err != nil {
+	const jailPath = "/etc/fail2ban/jail.d/sshd.local"
+	existing, err := os.ReadFile(jailPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		failStep()
-		log.Printf("⚠️ Failed to write /etc/fail2ban/jail.d/sshd.local: %v\n", err)
+		log.Printf("⚠️ Failed to read existing %s: %v\n", jailPath, err)
+		return
+	}
+	jailConfig := ensureFail2BanSSHDConfig(string(existing), sshPort)
+	if err := os.WriteFile(jailPath, []byte(jailConfig), 0644); err != nil {
+		failStep()
+		log.Printf("⚠️ Failed to write %s: %v\n", jailPath, err)
 		return
 	}
 	if err := enableAndRestartService("fail2ban"); err != nil {
@@ -930,7 +961,32 @@ func syncFail2BanSSHPort(sshPort string) {
 	}
 }
 
+func backupResolvConf() bool {
+	if _, err := os.Lstat("/etc/resolv.conf.bak"); !os.IsNotExist(err) {
+		return true
+	}
+	fi, statErr := os.Lstat("/etc/resolv.conf")
+	if statErr != nil || !fi.Mode().IsRegular() {
+		return true
+	}
+	data, readErr := os.ReadFile("/etc/resolv.conf")
+	if readErr != nil {
+		failStep()
+		log.Printf("⚠️ Failed to read /etc/resolv.conf for backup: %v\n", readErr)
+		return false
+	}
+	if writeErr := os.WriteFile("/etc/resolv.conf.bak", data, 0644); writeErr != nil {
+		failStep()
+		log.Printf("⚠️ Failed to back up /etc/resolv.conf: %v\n", writeErr)
+		return false
+	}
+	return true
+}
+
 func setupDNS() {
+	if !backupResolvConf() {
+		return
+	}
 	if err := exec.Command("systemctl", "cat", "systemd-resolved.service").Run(); err != nil {
 		if err := aptInstall("systemd-resolved"); err != nil {
 			failStep()
@@ -967,21 +1023,6 @@ func setupDNS() {
 	}
 	if linkDest, err := os.Readlink("/etc/resolv.conf"); err == nil && linkDest == targetResolv {
 		return
-	}
-	if _, err := os.Lstat("/etc/resolv.conf.bak"); os.IsNotExist(err) {
-		if fi, statErr := os.Lstat("/etc/resolv.conf"); statErr == nil && fi.Mode().IsRegular() {
-			data, readErr := os.ReadFile("/etc/resolv.conf")
-			if readErr != nil {
-				failStep()
-				log.Printf("⚠️ Failed to read /etc/resolv.conf for backup: %v\n", readErr)
-				return
-			}
-			if writeErr := os.WriteFile("/etc/resolv.conf.bak", data, 0644); writeErr != nil {
-				failStep()
-				log.Printf("⚠️ Failed to back up /etc/resolv.conf: %v\n", writeErr)
-				return
-			}
-		}
 	}
 	if fi, err := os.Lstat("/etc/resolv.conf"); err == nil && fi.Mode().IsRegular() {
 		_ = exec.Command("chattr", "-i", "/etc/resolv.conf").Run()

@@ -1097,3 +1097,78 @@ func updateFail2BanSSHPort(cfg, port string) (string, bool) {
 	updated := strings.Join(lines, "\n")
 	return updated, updated != cfg
 }
+
+func ensureFail2BanSSHDConfig(existing, sshPort string) string {
+	defaultBlock := fmt.Sprintf("[sshd]\nenabled = true\nbackend = systemd\nport = %s\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n", sshPort)
+	if strings.TrimSpace(existing) == "" {
+		return defaultBlock
+	}
+
+	updated, _ := updateFail2BanSSHPort(existing, sshPort)
+	lines := strings.Split(updated, "\n")
+	inSSHD := false
+	sshdFound := false
+	insertAfterIdx := -1
+	hasEnabled := false
+	hasBackend := false
+
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if end := strings.IndexByte(trimmed, ']'); end > 0 {
+				secName := strings.TrimSpace(trimmed[1:end])
+				inSSHD = strings.EqualFold(secName, "sshd")
+				if inSSHD && !sshdFound {
+					sshdFound = true
+					insertAfterIdx = i
+				}
+			}
+			continue
+		}
+		if !inSSHD {
+			continue
+		}
+		insertAfterIdx = i
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		switch {
+		case strings.EqualFold(key, "enabled"):
+			hasEnabled = true
+		case strings.EqualFold(key, "backend"):
+			hasBackend = true
+		}
+	}
+
+	if !sshdFound {
+		sep := "\n\n"
+		if strings.HasSuffix(existing, "\n\n") {
+			sep = ""
+		} else if strings.HasSuffix(existing, "\n") {
+			sep = "\n"
+		}
+		return existing + sep + defaultBlock
+	}
+
+	suffix := ""
+	if strings.HasSuffix(lines[insertAfterIdx], "\r") {
+		suffix = "\r"
+	}
+	var add []string
+	if !hasEnabled {
+		add = append(add, "enabled = true"+suffix)
+	}
+	if !hasBackend {
+		add = append(add, "backend = systemd"+suffix)
+	}
+	if len(add) == 0 {
+		return updated
+	}
+	lines = append(lines[:insertAfterIdx+1], append(add, lines[insertAfterIdx+1:]...)...)
+	return strings.Join(lines, "\n")
+}

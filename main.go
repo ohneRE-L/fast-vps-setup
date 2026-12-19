@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -157,6 +158,21 @@ func fileExists(path string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+func acquireInstanceLock() (func(), error) {
+	f, err := os.OpenFile("/run/fast-vps-setup.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func main() {
 	if _, err := os.Stat("/etc/debian_version"); os.IsNotExist(err) {
 		log.Fatalf("❌ Error: This script is only intended for Debian / Ubuntu! / Ошибка: Этот скрипт предназначен только для Debian / Ubuntu!")
@@ -164,6 +180,11 @@ func main() {
 	if os.Getuid() != 0 {
 		log.Fatalf("❌ Error: root required / Ошибка: требуется root (sudo)")
 	}
+	unlock, err := acquireInstanceLock()
+	if err != nil {
+		log.Fatalf("❌ Error: another fast-vps-setup instance is running or lock failed / Ошибка: другой экземпляр уже запущен или не удалось создать lock: %v", err)
+	}
+	defer unlock()
 
 	reader := bufio.NewReader(os.Stdin)
 

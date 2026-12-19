@@ -1282,3 +1282,53 @@ func TestRollbackReportsFailureAndContinues(t *testing.T) {
 		t.Fatalf("rollback stopped early: %v", err)
 	}
 }
+
+func TestEnsureFail2BanSSHDConfig(t *testing.T) {
+	t.Run("empty creates default", func(t *testing.T) {
+		got := ensureFail2BanSSHDConfig("", "2222")
+		want := "[sshd]\nenabled = true\nbackend = systemd\nport = 2222\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("preserves custom sshd settings and other sections", func(t *testing.T) {
+		existing := "[DEFAULT]\nignoreip = 127.0.0.1/8 203.0.113.10\n\n[sshd]\nenabled = true\nbackend = systemd\nport = 22\nmaxretry = 3\nfindtime = 5m\nbantime = 24h\n\n[nginx-http-auth]\nenabled = true\n"
+		got := ensureFail2BanSSHDConfig(existing, "2222")
+		for _, want := range []string{
+			"ignoreip = 127.0.0.1/8 203.0.113.10",
+			"port = 2222",
+			"maxretry = 3",
+			"findtime = 5m",
+			"bantime = 24h",
+			"[nginx-http-auth]",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q in:\n%s", want, got)
+			}
+		}
+		if again := ensureFail2BanSSHDConfig(got, "2222"); again != got {
+			t.Fatalf("expected idempotent result:\nfirst:\n%s\nsecond:\n%s", got, again)
+		}
+	})
+
+	t.Run("adds missing enabled and backend to existing sshd section", func(t *testing.T) {
+		existing := "[sshd]\nmaxretry = 4\n"
+		got := ensureFail2BanSSHDConfig(existing, "22022")
+		for _, want := range []string{"maxretry = 4", "port = 22022", "enabled = true", "backend = systemd"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("appends sshd block when section absent", func(t *testing.T) {
+		existing := "[recidive]\nenabled = true\n"
+		got := ensureFail2BanSSHDConfig(existing, "2222")
+		for _, want := range []string{"[recidive]", "[sshd]", "port = 2222"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q in:\n%s", want, got)
+			}
+		}
+	})
+}

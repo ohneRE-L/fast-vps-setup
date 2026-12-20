@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -272,6 +273,109 @@ func TestSSHBanner(t *testing.T) {
 		if (err == nil) != strings.HasPrefix(banner, "SSH-") {
 			t.Fatalf("banner %q: %v", banner, err)
 		}
+	}
+}
+
+func TestPanelStartupRemainsBlockedAfterFailure(t *testing.T) {
+	failure := errors.New("injected failure")
+	for _, stage := range []string{"installer", "settings", "restart"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("FAIL_STAGE", stage)
+			guard := filepath.Join(dir, "x-ui.service.d", "hold.conf")
+			t.Setenv("PANEL_GUARD", guard)
+			script := `#!/bin/sh
+case "$1" in
+  is-active) echo active ;;
+  stop|daemon-reload) exit 0 ;;
+  restart)
+    if [ -e "$PANEL_GUARD" ]; then exit 2; fi
+    if [ "$FAIL_STAGE" = restart ]; then exit 1; fi ;;
+esac
+exit 0
+`
+			if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := configurePanel(guard, func() error {
+				if _, err := os.Stat(guard); err != nil {
+					t.Fatal(err)
+				}
+				if stage == "installer" {
+					return failure
+				}
+				return nil
+			}, func() (bool, error) {
+				if stage == "settings" {
+					return true, failure
+				}
+				return true, nil
+			})
+			if err == nil || !strings.Contains(err.Error(), guard) || saved != (stage != "installer") {
+				t.Fatalf("unexpected result: saved=%v, err=%v", saved, err)
+			}
+			content, err := os.ReadFile(guard)
+			if err != nil || string(content) != "[Unit]\nConditionPathExists=!"+guard+"\n" {
+				t.Fatalf("persistent guard = %q, err=%v", content, err)
+			}
+		})
+	}
+}
+
+func TestConfigureFail2BanSSH(t *testing.T) {
+	const before = "# local settings\n[sshd]\nenabled = false\nbackend = polling\nport = 22\nbanaction = custom\nignoreip = 192.0.2.40\n\n[custom]\nfilter = custom\n"
+	for _, stage := range []string{"success", "validation", "enable", "restart"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("FAIL_STAGE", stage)
+			path := filepath.Join(dir, "sshd.local")
+			t.Setenv("JAIL_CONFIG", path)
+			trace := filepath.Join(dir, "trace")
+			t.Setenv("TRACE", trace)
+			if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for name, script := range map[string]string{
+				"fail2ban-client": "echo validate >> \"$TRACE\"\n[ \"$1\" = -t ] && [ \"$FAIL_STAGE\" != validation ]\n",
+				"systemctl": `echo "$1" >> "$TRACE"
+case "$1" in
+  is-active) echo active ;;
+  enable) [ "$FAIL_STAGE" != enable ] ;;
+  restart) if [ "$FAIL_STAGE" = restart ]; then
+    while IFS= read -r line; do
+      if [ "$line" = 'port = 2222' ]; then exit 1; fi
+    done < "$JAIL_CONFIG"
+  fi ;;
+esac
+`,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := configureFail2BanSSH(path, "2222")
+			if (err == nil) != (stage == "success") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantConfig, wantTrace := before, "validate\n"
+			switch stage {
+			case "success":
+				wantConfig = strings.Replace(before, "port = 22\n", "port = 2222\n", 1)
+				wantTrace += "enable\nis-active\nrestart\n"
+			case "enable":
+				wantTrace += "enable\n"
+			case "restart":
+				wantTrace += "enable\nis-active\nrestart\nrestart\n"
+			}
+			if content, err := os.ReadFile(path); err != nil || string(content) != wantConfig {
+				t.Fatalf("config = %q, err=%v", content, err)
+			}
+			if content, err := os.ReadFile(trace); err != nil || string(content) != wantTrace {
+				t.Fatalf("commands = %q, err=%v", content, err)
+			}
+		})
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -647,87 +648,62 @@ fi
 	}
 }
 
-// The upstream installer restarts x-ui before returning. Hold starts until
-// the private listener has been written and read back.
-func holdPanelStart() (func() error, error) {
-	const dir = "/run/systemd/system/x-ui.service.d"
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, err
+// Keep the guard across reboots until the requested listener is verified.
+const panelStartGuard = "/etc/systemd/system/x-ui.service.d/zz-fast-vps-setup-hold.conf"
+
+func holdPanelStart(guard string) error {
+	if err := os.MkdirAll(filepath.Dir(guard), 0755); err != nil {
+		return err
 	}
-	guard, err := os.CreateTemp(dir, "fast-vps-*.conf")
-	if err != nil {
-		return nil, err
+	config := fmt.Sprintf("[Unit]\nConditionPathExists=!%s\n", guard)
+	var rb fileRollback
+	if err := rb.WriteFile(guard, []byte(config), 0644); err != nil {
+		return errors.Join(err, rb.Rollback())
 	}
-	release := func() error {
-		if err := os.Remove(guard.Name()); err != nil {
-			return err
-		}
-		return run("systemctl", "daemon-reload")
-	}
-	_, writeErr := fmt.Fprintf(guard, "[Unit]\nConditionPathExists=!%s\n", guard.Name())
-	closeErr := guard.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		return nil, errors.Join(err, release())
-	}
-	if err := run("systemctl", "daemon-reload"); err != nil {
-		return nil, errors.Join(err, release())
-	}
-	return release, nil
+	return run("systemctl", "daemon-reload")
 }
 
-func setupPanel(user, pass, path string, public bool) (saved bool, err error) {
-	var release func() error
-	if !public {
-		release, err = holdPanelStart()
+func setupPanel(user, pass, path string, public bool) (bool, error) {
+	return configurePanel(panelStartGuard, install3xUIOfficial, func() (bool, error) {
+		fmt.Println("\n" + T.Finalizing)
+		return finalConfig(user, pass, path, public)
+	})
+}
+
+func configurePanel(guard string, install func() error, configure func() (bool, error)) (saved bool, err error) {
+	if err := holdPanelStart(guard); err != nil {
+		return false, fmt.Errorf("hold x-ui startup: %w", err)
+	}
+	defer func() {
 		if err != nil {
+			err = fmt.Errorf("x-ui setup incomplete (startup guard %s, retry setup to release it): %w", guard, err)
+		}
+	}()
+	// An existing listener must stop before the installer changes its settings.
+	if isServiceActive("x-ui.service") {
+		if err := run("systemctl", "stop", "x-ui.service"); err != nil {
 			return false, err
 		}
-		defer func() {
-			if release != nil {
-				err = errors.Join(err, release())
-			}
-		}()
 	}
-	if err := install3xUIOfficial(); err != nil {
+	if err := install(); err != nil {
 		return false, err
 	}
-	fmt.Println("\n" + T.Finalizing)
-	saved, err = finalConfig(user, pass, path, public)
+	saved, err = configure()
 	if err != nil {
-		if !public && release != nil {
-			if restoreErr := enforcePanelPrivate(); restoreErr != nil {
-				log.Printf("⚠️ Could not confirm 3x-ui private listenIP 127.0.0.1 (%v); keeping systemd start hold in place\n", restoreErr)
-				release = nil
-			}
-		}
 		return saved, err
 	}
-	if release != nil {
-		err = release()
-		release = nil
-		if err != nil {
-			return saved, err
-		}
+	if err := os.Remove(guard); err != nil {
+		return saved, err
 	}
-	return saved, restartPanel()
-}
-
-func enforcePanelPrivate() error {
-	const binary = "/usr/local/x-ui/x-ui"
-	if !fileExists(binary) {
-		return fmt.Errorf("%s not found", binary)
+	if err = run("systemctl", "daemon-reload"); err == nil {
+		err = restartPanel()
 	}
-	if out, err := exec.Command(binary, "setting", "-listenIP", "127.0.0.1").CombinedOutput(); err != nil {
-		return fmt.Errorf("set listenIP 127.0.0.1: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	settings, err := exec.Command(binary, "setting", "-show", "-getListen").Output()
 	if err != nil {
-		return fmt.Errorf("read x-ui settings: %w", err)
+		holdErr := holdPanelStart(guard)
+		stopErr := run("systemctl", "stop", "x-ui.service")
+		return saved, errors.Join(err, holdErr, stopErr)
 	}
-	if !hasOutputLine(string(settings), "listenIP: 127.0.0.1") {
-		return fmt.Errorf("x-ui did not confirm listenIP: 127.0.0.1")
-	}
-	return nil
+	return saved, nil
 }
 
 func install3xUIOfficial() error {
@@ -918,23 +894,41 @@ func installFail2Ban(sshPort string) {
 		log.Printf("⚠️ Failed to create /etc/fail2ban/jail.d: %v\n", err)
 		return
 	}
-	const jailPath = "/etc/fail2ban/jail.d/sshd.local"
+	if err := configureFail2BanSSH("/etc/fail2ban/jail.d/sshd.local", sshPort); err != nil {
+		failStep()
+		log.Printf("⚠️ Failed to configure Fail2Ban: %v", err)
+	}
+}
+
+func configureFail2BanSSH(jailPath, sshPort string) error {
 	existing, err := os.ReadFile(jailPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		failStep()
-		log.Printf("⚠️ Failed to read existing %s: %v\n", jailPath, err)
-		return
+		return err
 	}
-	jailConfig := ensureFail2BanSSHDConfig(string(existing), sshPort)
-	if err := os.WriteFile(jailPath, []byte(jailConfig), 0644); err != nil {
-		failStep()
-		log.Printf("⚠️ Failed to write %s: %v\n", jailPath, err)
-		return
+	config := ensureFail2BanSSHDConfig(string(existing), sshPort)
+	var rb fileRollback
+	if config != string(existing) {
+		if err := rb.WriteFile(jailPath, []byte(config), 0644); err != nil {
+			return errors.Join(err, rb.Rollback())
+		}
 	}
-	if err := enableAndRestartService("fail2ban"); err != nil {
-		failStep()
-		log.Printf("⚠️ Failed to enable/restart fail2ban: %v\n", err)
+	if err := run("fail2ban-client", "-t"); err != nil {
+		return errors.Join(err, rb.Rollback())
 	}
+	if err := run("systemctl", "enable", "fail2ban"); err != nil {
+		return errors.Join(err, rb.Rollback())
+	}
+	wasActive := isServiceActive("fail2ban")
+	if err := run("systemctl", "restart", "fail2ban"); err != nil {
+		if restoreErr := rb.Rollback(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		if wasActive {
+			return errors.Join(err, run("systemctl", "restart", "fail2ban"))
+		}
+		return err
+	}
+	return nil
 }
 
 func syncFail2BanSSHPort(sshPort string) {

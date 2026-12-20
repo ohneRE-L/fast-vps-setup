@@ -6,14 +6,17 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -638,8 +641,568 @@ func getIP() string {
 	return "<IP_SERVER>"
 }
 
-func formatPanelURL(ip, secretPath string) string {
-	return fmt.Sprintf("http://%s/%s/", net.JoinHostPort(ip, "3"), secretPath)
+type panelCertCandidate struct {
+	host     string
+	wildcard string
+}
+
+type panelProbeTarget struct {
+	host     string
+	wildcard string
+	tlsCfg   *tls.Config
+}
+
+func parseFirstCertificate(certPEM []byte) (*x509.Certificate, error) {
+	for rest := certPEM; len(rest) > 0; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			return x509.ParseCertificate(block.Bytes)
+		}
+	}
+	return nil, fmt.Errorf("invalid x-ui certificate")
+}
+
+func normalizePanelDomain(raw string) (string, error) {
+	domain := strings.TrimSpace(raw)
+	if domain == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+		if ip := net.ParseIP(domain[1 : len(domain)-1]); ip != nil {
+			return ip.String(), nil
+		}
+	}
+	if ip := net.ParseIP(domain); ip != nil {
+		return ip.String(), nil
+	}
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	if domain == "" || strings.ContainsAny(domain, " \t\r\n/\\") {
+		return "", fmt.Errorf("invalid x-ui Listen Domain %q", raw)
+	}
+	return domain, nil
+}
+
+func parseEnvFileVars(content string) map[string]string {
+	vars := make(map[string]string)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if key != "" {
+			vars[key] = val
+		}
+	}
+	return vars
+}
+
+func parseSQLiteTupleStrings(tuple string) ([]string, bool) {
+	var fields []string
+	i := 0
+	n := len(tuple)
+	for i < n {
+		for i < n && (tuple[i] == ' ' || tuple[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if tuple[i] == '\'' {
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < n {
+				if tuple[i] == '\'' {
+					if i+1 < n && tuple[i+1] == '\'' {
+						sb.WriteByte('\'')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				sb.WriteByte(tuple[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			fields = append(fields, sb.String())
+		} else {
+			start := i
+			for i < n && tuple[i] != ',' {
+				i++
+			}
+			token := strings.TrimSpace(tuple[start:i])
+			if strings.EqualFold(token, "NULL") {
+				token = ""
+			}
+			fields = append(fields, token)
+		}
+		for i < n && (tuple[i] == ' ' || tuple[i] == '\t') {
+			i++
+		}
+		if i < n {
+			if tuple[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
+	}
+	return fields, true
+}
+
+func parseSQLiteDumpSetting(sqlDump, wantKey string) (string, bool) {
+	var foundVal string
+	var found bool
+	for _, rawLine := range strings.Split(sqlDump, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasSuffix(line, ");") {
+			continue
+		}
+		lower := strings.ToLower(line)
+		var tuple string
+		for _, prefix := range []string{
+			`insert into "settings" values(`,
+			`insert into settings values(`,
+			"insert into `settings` values(",
+		} {
+			if strings.HasPrefix(lower, prefix) {
+				tuple = line[len(prefix) : len(line)-2]
+				break
+			}
+		}
+		if tuple == "" {
+			continue
+		}
+		fields, ok := parseSQLiteTupleStrings(tuple)
+		if ok && len(fields) >= 3 && fields[1] == wantKey {
+			foundVal = fields[2]
+			found = true
+		}
+	}
+	return foundVal, found
+}
+
+func formatPgpassLine(password string) (string, error) {
+	if strings.ContainsAny(password, "\r\n") {
+		return "", fmt.Errorf("PostgreSQL password contains unsupported newline")
+	}
+	escaped := strings.ReplaceAll(password, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, ":", `\:`)
+	return "*:*:*:*:" + escaped + "\n", nil
+}
+
+func quoteLibpqValue(v string) string {
+	if v != "" && !strings.ContainsAny(v, " \t\r\n'\\") {
+		return v
+	}
+	var sb strings.Builder
+	sb.WriteByte('\'')
+	for i := 0; i < len(v); i++ {
+		if v[i] == '\\' || v[i] == '\'' {
+			sb.WriteByte('\\')
+		}
+		sb.WriteByte(v[i])
+	}
+	sb.WriteByte('\'')
+	return sb.String()
+}
+
+func isLibpqSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
+}
+
+func sanitizeLibpqConninfo(dsn string) (sanitized, password string, hasPassword bool, err error) {
+	var tokens []string
+	i := 0
+	n := len(dsn)
+	for i < n {
+		for i < n && isLibpqSpace(dsn[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && !isLibpqSpace(dsn[i]) && dsn[i] != '=' {
+			i++
+		}
+		if i == keyStart {
+			return "", "", false, fmt.Errorf("invalid PostgreSQL DSN format")
+		}
+		keyword := dsn[keyStart:i]
+		for i < n && isLibpqSpace(dsn[i]) {
+			i++
+		}
+		if i >= n || dsn[i] != '=' {
+			return "", "", false, fmt.Errorf("invalid PostgreSQL DSN format")
+		}
+		i++
+		for i < n && isLibpqSpace(dsn[i]) {
+			i++
+		}
+
+		var val strings.Builder
+		if i < n && dsn[i] == '\'' {
+			i++
+			closed := false
+			for i < n {
+				if dsn[i] == '\\' {
+					i++
+					if i >= n {
+						return "", "", false, fmt.Errorf("unterminated quoted value in PostgreSQL DSN")
+					}
+					val.WriteByte(dsn[i])
+					i++
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				val.WriteByte(dsn[i])
+				i++
+			}
+			if !closed {
+				return "", "", false, fmt.Errorf("unterminated quoted value in PostgreSQL DSN")
+			}
+		} else {
+			for i < n && !isLibpqSpace(dsn[i]) {
+				if dsn[i] == '\\' {
+					i++
+					if i >= n {
+						return "", "", false, fmt.Errorf("invalid escape in PostgreSQL DSN")
+					}
+				}
+				val.WriteByte(dsn[i])
+				i++
+			}
+		}
+
+		v := val.String()
+		if strings.EqualFold(keyword, "password") {
+			if v != "" {
+				password = v
+				hasPassword = true
+			}
+			continue
+		}
+		tokens = append(tokens, keyword+"="+quoteLibpqValue(v))
+	}
+	if len(tokens) == 0 && !hasPassword {
+		return "", "", false, fmt.Errorf("empty PostgreSQL DSN")
+	}
+	if hasPassword {
+		if _, err := formatPgpassLine(password); err != nil {
+			return "", "", false, err
+		}
+	}
+	return strings.Join(tokens, " "), password, hasPassword, nil
+}
+
+func sanitizePostgresDSN(rawDSN string) (sanitized, password string, hasPassword bool, err error) {
+	dsn := strings.TrimSpace(rawDSN)
+	if dsn == "" {
+		return "", "", false, fmt.Errorf("empty PostgreSQL DSN")
+	}
+	lower := strings.ToLower(dsn)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, parseErr := url.Parse(dsn)
+		if parseErr != nil {
+			return "", "", false, fmt.Errorf("invalid PostgreSQL URI")
+		}
+		if u.User != nil {
+			if pw, ok := u.User.Password(); ok {
+				password = pw
+				hasPassword = pw != ""
+				if u.User.Username() == "" {
+					u.User = nil
+				} else {
+					u.User = url.User(u.User.Username())
+				}
+			}
+		}
+		if u.RawQuery != "" {
+			q, qErr := url.ParseQuery(u.RawQuery)
+			if qErr != nil {
+				return "", "", false, fmt.Errorf("invalid PostgreSQL URI query")
+			}
+			var deleteKeys []string
+			for k, vals := range q {
+				if strings.EqualFold(k, "password") {
+					if !hasPassword {
+						for _, v := range vals {
+							if v != "" {
+								password = v
+								hasPassword = true
+								break
+							}
+						}
+					}
+					deleteKeys = append(deleteKeys, k)
+				}
+			}
+			for _, k := range deleteKeys {
+				q.Del(k)
+			}
+			u.RawQuery = q.Encode()
+		}
+		if hasPassword {
+			if _, err := formatPgpassLine(password); err != nil {
+				return "", "", false, err
+			}
+		}
+		return u.String(), password, hasPassword, nil
+	}
+	return sanitizeLibpqConninfo(dsn)
+}
+
+func wildcardCandidate(pattern string) (string, bool) {
+	pattern = strings.TrimSpace(pattern)
+	if !strings.HasPrefix(pattern, "*.") || len(pattern) <= 2 || strings.Contains(pattern[2:], "*") {
+		return "", false
+	}
+	return "panel." + strings.ToLower(pattern[2:]), true
+}
+
+func selectPanelCertCandidates(cert *x509.Certificate, webDomain string, public bool) ([]panelCertCandidate, error) {
+	if cert == nil {
+		return nil, fmt.Errorf("missing x-ui certificate")
+	}
+	domain, err := normalizePanelDomain(webDomain)
+	if err != nil {
+		return nil, err
+	}
+	if domain != "" {
+		if err := cert.VerifyHostname(domain); err != nil {
+			return nil, fmt.Errorf("x-ui Listen Domain %q does not match panel certificate: %w", domain, err)
+		}
+		return []panelCertCandidate{{host: domain}}, nil
+	}
+
+	var loopback, concreteDNS, concreteIP, wildcardDNS []panelCertCandidate
+	add := func(dst *[]panelCertCandidate, host, wildcard string) {
+		if host != "" && !strings.ContainsAny(host, " \t\r\n") && cert.VerifyHostname(host) == nil {
+			*dst = append(*dst, panelCertCandidate{host: host, wildcard: wildcard})
+		}
+	}
+
+	// Prefer 127.0.0.1, localhost, and ::1 for local tunnels in that order.
+	for _, ip := range cert.IPAddresses {
+		if ip.Equal(net.IPv4(127, 0, 0, 1)) {
+			add(&loopback, "127.0.0.1", "")
+		}
+	}
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(name, "localhost") {
+			add(&loopback, "localhost", "")
+		}
+	}
+	for _, ip := range cert.IPAddresses {
+		if ip.Equal(net.IPv6loopback) {
+			add(&loopback, "::1", "")
+		}
+	}
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(name, "localhost") {
+			continue
+		}
+		if strings.Contains(name, "*") {
+			if candidate, ok := wildcardCandidate(name); ok {
+				add(&wildcardDNS, candidate, strings.ToLower(strings.TrimSpace(name)))
+			}
+			continue
+		}
+		add(&concreteDNS, strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ".")), "")
+	}
+	for _, ip := range cert.IPAddresses {
+		if ip.Equal(net.IPv4(127, 0, 0, 1)) || ip.Equal(net.IPv6loopback) {
+			continue
+		}
+		if ip.IsLoopback() {
+			add(&loopback, ip.String(), "")
+			continue
+		}
+		add(&concreteIP, ip.String(), "")
+	}
+
+	var groups [][]panelCertCandidate
+	if public {
+		groups = [][]panelCertCandidate{concreteDNS, concreteIP, wildcardDNS, loopback}
+	} else {
+		groups = [][]panelCertCandidate{loopback, concreteDNS, concreteIP, wildcardDNS}
+	}
+	var out []panelCertCandidate
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		for _, c := range group {
+			key := strings.ToLower(c.host)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, c)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("x-ui certificate has no usable DNS or IP SAN")
+	}
+	return out, nil
+}
+
+func selectPanelCertHost(cert *x509.Certificate, webDomain string, public bool) (string, error) {
+	candidates, err := selectPanelCertCandidates(cert, webDomain, public)
+	if err != nil {
+		return "", err
+	}
+	return candidates[0].host, nil
+}
+
+func panelProbeTargets(certPEM []byte, webDomain string, public bool) (string, []panelProbeTarget, error) {
+	if len(certPEM) == 0 {
+		domain, err := normalizePanelDomain(webDomain)
+		if err != nil {
+			return "", nil, err
+		}
+		return "http", []panelProbeTarget{{host: domain}}, nil
+	}
+	cert, err := parseFirstCertificate(certPEM)
+	if err != nil {
+		return "", nil, err
+	}
+	candidates, err := selectPanelCertCandidates(cert, webDomain, public)
+	if err != nil {
+		return "", nil, err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	targets := make([]panelProbeTarget, 0, len(candidates))
+	for _, c := range candidates {
+		targets = append(targets, panelProbeTarget{
+			host:     c.host,
+			wildcard: c.wildcard,
+			tlsCfg:   &tls.Config{RootCAs: roots, ServerName: c.host, MinVersion: tls.VersionTLS12},
+		})
+	}
+	return "https", targets, nil
+}
+
+func panelTLSConfig(certPEM []byte, webDomain string, public bool) (*tls.Config, string, error) {
+	_, targets, err := panelProbeTargets(certPEM, webDomain, public)
+	if err != nil || len(targets) == 0 || targets[0].tlsCfg == nil {
+		if err == nil {
+			err = fmt.Errorf("invalid x-ui certificate")
+		}
+		return nil, "", err
+	}
+	return targets[0].tlsCfg, targets[0].host, nil
+}
+
+func formatPanelURL(scheme, host, port, secretPath string) string {
+	return fmt.Sprintf("%s://%s/%s/", scheme, net.JoinHostPort(host, port), secretPath)
+}
+
+func formatPanelAccess(public bool, scheme, panelHost, wildcardPattern, ip, sshPort, login, secretPath string, msgs Messages) (tunnelCmd, panelURL, notice string) {
+	if public {
+		host := ip
+		if panelHost != "" {
+			host = panelHost
+		}
+		panelURL = formatPanelURL(scheme, host, "3", secretPath)
+		if scheme == "http" {
+			notice = msgs.PanelSecurityNotice
+		} else if wildcardPattern != "" {
+			notice = fmt.Sprintf(msgs.PanelWildcardNotice, wildcardPattern, host)
+		}
+		return "", panelURL, notice
+	}
+
+	targetHost := "127.0.0.1"
+	bindHost := "127.0.0.1"
+	if panelHost != "" {
+		targetHost = panelHost
+		switch {
+		case panelHost == "127.0.0.1", panelHost == "::1", strings.EqualFold(panelHost, "localhost"):
+			bindHost = panelHost
+		}
+	}
+	if isValidPort(sshPort) {
+		tunnelCmd = fmt.Sprintf("ssh -N -L %s:127.0.0.1:3 -p %s %s@%s", net.JoinHostPort(bindHost, "8080"), sshPort, login, ip)
+	}
+	panelURL = formatPanelURL(scheme, targetHost, "8080", secretPath)
+	if !strings.EqualFold(targetHost, bindHost) {
+		hostPort := net.JoinHostPort(targetHost, "8080")
+		if net.ParseIP(targetHost) != nil {
+			notice = fmt.Sprintf(msgs.PanelTLSTunnelIPNotice, targetHost, hostPort, panelURL)
+		} else {
+			notice = fmt.Sprintf(msgs.PanelTLSTunnelDNSNotice, targetHost, targetHost, hostPort, panelURL)
+		}
+	}
+	return tunnelCmd, panelURL, notice
+}
+
+func parseServiceActiveState(stdout, stderr string, exitCode int, err error) (bool, error) {
+	state := strings.TrimSpace(stdout)
+	if err == nil {
+		if state == "active" {
+			return true, nil
+		}
+		return false, fmt.Errorf("unexpected systemctl is-active state %q", state)
+	}
+	if (exitCode == 3 || exitCode == 4) && (state == "inactive" || state == "failed") {
+		return false, nil
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = state
+	}
+	if msg != "" {
+		return false, fmt.Errorf("systemctl is-active failed: %w (%s)", err, msg)
+	}
+	return false, fmt.Errorf("systemctl is-active failed: %w", err)
+}
+
+func parseServiceEnabledState(stdout, stderr string, exitCode int, err error) (bool, error) {
+	state := strings.TrimSpace(stdout)
+	if err == nil {
+		switch state {
+		case "enabled", "enabled-runtime", "static", "indirect", "alias", "generated":
+			return true, nil
+		}
+		return false, fmt.Errorf("unexpected systemctl is-enabled state %q", state)
+	}
+	if exitCode > 0 {
+		switch state {
+		case "disabled", "linked", "linked-runtime", "masked", "masked-runtime", "not-found":
+			return false, nil
+		}
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = state
+	}
+	if msg != "" {
+		return false, fmt.Errorf("systemctl is-enabled failed: %w (%s)", err, msg)
+	}
+	return false, fmt.Errorf("systemctl is-enabled failed: %w", err)
 }
 
 func isValidPort(p string) bool {
@@ -1066,15 +1629,21 @@ func updateFail2BanSSHPort(cfg, port string) (string, bool) {
 			continue
 		}
 		insertAfterIdx = i
-		eq := strings.IndexByte(trimmed, '=')
-		if eq > 0 && strings.EqualFold(strings.TrimSpace(trimmed[:eq]), "port") {
+		delimiter := strings.IndexAny(trimmed, "=:")
+		if delimiter > 0 && strings.EqualFold(strings.TrimSpace(trimmed[:delimiter]), "port") {
 			suffix := ""
 			if strings.HasSuffix(rawLine, "\r") {
 				suffix = "\r"
 			}
 			if !portUpdated {
 				indent := rawLine[:len(rawLine)-len(strings.TrimLeft(rawLine, " \t"))]
-				lines[i] = indent + "port = " + port + suffix
+				if strings.TrimSpace(trimmed[delimiter+1:]) != port {
+					if trimmed[delimiter] == ':' {
+						lines[i] = indent + "port: " + port + suffix
+					} else {
+						lines[i] = indent + "port = " + port + suffix
+					}
+				}
 				portUpdated = true
 			} else {
 				lines[i] = "#" + rawLine
@@ -1132,11 +1701,11 @@ func ensureFail2BanSSHDConfig(existing, sshPort string) string {
 			continue
 		}
 		insertAfterIdx = i
-		eq := strings.IndexByte(trimmed, '=')
-		if eq <= 0 {
+		delimiter := strings.IndexAny(trimmed, "=:")
+		if delimiter <= 0 {
 			continue
 		}
-		key := strings.TrimSpace(trimmed[:eq])
+		key := strings.TrimSpace(trimmed[:delimiter])
 		switch {
 		case strings.EqualFold(key, "enabled"):
 			hasEnabled = true

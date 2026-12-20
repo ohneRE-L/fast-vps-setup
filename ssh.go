@@ -287,7 +287,7 @@ func listenAddressPort(dump string) string {
 }
 
 func getCurrentSSHPort() string {
-	if isServiceActive("ssh.socket") {
+	if active, err := isServiceActive("ssh.socket"); err == nil && active {
 		out, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output()
 		if err != nil {
 			return ""
@@ -476,9 +476,9 @@ func applySSHPort(port, prevPort, key string) error {
 
 	activeUnit := ""
 	if socket {
-		if isServiceActive("ssh") {
+		if active, err := isServiceActive("ssh"); err == nil && active {
 			activeUnit = "ssh"
-		} else if isServiceActive("sshd") {
+		} else if active, err := isServiceActive("sshd"); err == nil && active {
 			activeUnit = "sshd"
 		}
 	}
@@ -541,8 +541,9 @@ func applySSHPort(port, prevPort, key string) error {
 			_, actualPort, _ := net.SplitHostPort(address)
 			validPorts = validPorts && actualPort == port
 		}
+		active, activeErr := isServiceActive("ssh.socket")
 		if err != nil || parseErr != nil || configErr != nil || !validPorts ||
-			effectiveConfig != socketConfig || !isServiceActive("ssh.socket") {
+			effectiveConfig != socketConfig || activeErr != nil || !active {
 			rollback(true)
 			return fmt.Errorf("ssh.socket did not confirm port %s", port)
 		}
@@ -877,9 +878,21 @@ func setupSSHKey(key, port string) {
 	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
 	if isSSHSocketActive(string(outActive), string(outEnabled)) {
 		activeUnit := ""
-		if isServiceActive("ssh") {
+		if active, err := isServiceActive("ssh"); err != nil {
+			failStep()
+			finishSSHKeyEdits(&edits, false)
+			restoreSSHFiles(&rb)
+			log.Printf("⚠️ Could not determine ssh service state, reverting configuration: %v\n", err)
+			return
+		} else if active {
 			activeUnit = "ssh"
-		} else if isServiceActive("sshd") {
+		} else if active, err := isServiceActive("sshd"); err != nil {
+			failStep()
+			finishSSHKeyEdits(&edits, false)
+			restoreSSHFiles(&rb)
+			log.Printf("⚠️ Could not determine sshd service state, reverting configuration: %v\n", err)
+			return
+		} else if active {
 			activeUnit = "sshd"
 		}
 		if activeUnit != "" {
@@ -914,8 +927,11 @@ func disableSSHSocket(preservedPort string) {
 	wasActive := strings.TrimSpace(string(outActive)) == "active"
 	enState := strings.TrimSpace(string(outEnabled))
 	wasEnabled := enState == "enabled" || enState == "enabled-runtime"
-	sshWasActive := isServiceActive("ssh")
-	sshdWasActive := !sshWasActive && isServiceActive("sshd")
+	sshWasActive, _ := isServiceActive("ssh")
+	sshdWasActive := false
+	if !sshWasActive {
+		sshdWasActive, _ = isServiceActive("sshd")
+	}
 
 	// Keep socket drop-ins intact for a future re-enable or a rollback.
 	rollbackSocket := func() {
@@ -929,9 +945,11 @@ func disableSSHSocket(preservedPort string) {
 				_ = exec.Command("systemctl", "stop", "sshd").Run()
 				_ = run("systemctl", "restart", "ssh.socket")
 			}
-			if sshWasActive || isServiceActive("ssh") {
+			sshNowActive, _ := isServiceActive("ssh")
+			sshdNowActive, _ := isServiceActive("sshd")
+			if sshWasActive || sshNowActive {
 				_ = run("systemctl", "restart", "ssh")
-			} else if sshdWasActive || isServiceActive("sshd") {
+			} else if sshdWasActive || sshdNowActive {
 				_ = run("systemctl", "restart", "sshd")
 			}
 		}

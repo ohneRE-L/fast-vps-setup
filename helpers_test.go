@@ -2,13 +2,24 @@ package main
 
 import (
 	"bufio"
+	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/pem"
+	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -914,13 +925,19 @@ func TestNewHTTPClientTLSMinVersion(t *testing.T) {
 }
 
 func TestFormatPanelURL(t *testing.T) {
-	if got := formatPanelURL("203.0.113.10", "abc123"); got != "http://203.0.113.10:3/abc123/" {
+	if got := formatPanelURL("https", "203.0.113.10", "3", "abc123"); got != "https://203.0.113.10:3/abc123/" {
+		t.Errorf("HTTPS panel URL = %q", got)
+	}
+	if got := formatPanelURL("https", "panel.example.org", "3", "abc123"); got != "https://panel.example.org:3/abc123/" {
+		t.Errorf("HTTPS domain panel URL = %q", got)
+	}
+	if got := formatPanelURL("http", "203.0.113.10", "3", "abc123"); got != "http://203.0.113.10:3/abc123/" {
 		t.Fatalf("unexpected IPv4 URL: %s", got)
 	}
-	if got := formatPanelURL("2001:db8::1", "abc123"); got != "http://[2001:db8::1]:3/abc123/" {
+	if got := formatPanelURL("http", "2001:db8::1", "3", "abc123"); got != "http://[2001:db8::1]:3/abc123/" {
 		t.Fatalf("unexpected IPv6 URL: %s", got)
 	}
-	if got := formatPanelURL("<IP_SERVER>", "abc123"); got != "http://<IP_SERVER>:3/abc123/" {
+	if got := formatPanelURL("http", "<IP_SERVER>", "3", "abc123"); got != "http://<IP_SERVER>:3/abc123/" {
 		t.Fatalf("unexpected placeholder URL: %s", got)
 	}
 }
@@ -1284,6 +1301,17 @@ func TestRollbackReportsFailureAndContinues(t *testing.T) {
 }
 
 func TestEnsureFail2BanSSHDConfig(t *testing.T) {
+	t.Run("preserves colon and mixed delimiters", func(t *testing.T) {
+		existing := "[sshd]\r\nenabled: false\r\nbackend = polling\r\nport: 22\r\nignoreip: ::1\r\n\r\n[custom]\r\nport: 80\r\n"
+		want := strings.Replace(existing, "port: 22", "port: 2222", 1)
+		if got := ensureFail2BanSSHDConfig(existing, "2222"); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if got, changed := updateFail2BanSSHPort(want, "2222"); changed || got != want {
+			t.Fatalf("expected unchanged colon-delimited port, got %q", got)
+		}
+	})
+
 	t.Run("empty creates default", func(t *testing.T) {
 		got := ensureFail2BanSSHDConfig("", "2222")
 		want := "[sshd]\nenabled = true\nbackend = systemd\nport = 2222\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n"
@@ -1329,6 +1357,608 @@ func TestEnsureFail2BanSSHDConfig(t *testing.T) {
 			if !strings.Contains(got, want) {
 				t.Fatalf("expected %q in:\n%s", want, got)
 			}
+		}
+	})
+}
+
+func makeTestCert(t *testing.T, dnsNames []string, ips []net.IP, caCert *x509.Certificate, caKey *ecdsa.PrivateKey) (certPEM []byte, tlsCert tls.Certificate, parsed *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "test-panel"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              dnsNames,
+		IPAddresses:           ips,
+	}
+	signerCert := tmpl
+	signerKey := key
+	if caCert != nil && caKey != nil {
+		signerCert = caCert
+		signerKey = caKey
+	} else {
+		tmpl.KeyUsage |= x509.KeyUsageCertSign
+		tmpl.IsCA = true
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signerCert, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err = x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	tlsCert, err = tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certPEM, tlsCert, parsed
+}
+
+func makeTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, key
+}
+
+func TestPanelTLSConfigAndSelectHost(t *testing.T) {
+	caCert, caKey := makeTestCA(t)
+
+	tests := []struct {
+		name      string
+		dns       []string
+		ips       []net.IP
+		webDomain string
+		caSigned  bool
+		public    bool
+		wantHost  string
+	}{
+		{
+			name:     "wildcard plus concrete SAN prefers concrete",
+			dns:      []string{"*.example.org", "panel.example.org"},
+			caSigned: true,
+			public:   false,
+			wantHost: "panel.example.org",
+		},
+		{
+			name:      "wildcard with configured webDomain uses webDomain",
+			dns:       []string{"*.example.org"},
+			webDomain: "Admin.Example.ORG.",
+			caSigned:  true,
+			public:    false,
+			wantHost:  "admin.example.org",
+		},
+		{
+			name:      "multiple SANs with configured webDomain uses webDomain",
+			dns:       []string{"example.org", "admin.example.org"},
+			webDomain: "admin.example.org",
+			public:    true,
+			wantHost:  "admin.example.org",
+		},
+		{
+			name:      "loopback SAN with configured webDomain still uses webDomain",
+			dns:       []string{"admin.example.org"},
+			ips:       []net.IP{net.ParseIP("127.0.0.1")},
+			webDomain: "admin.example.org",
+			public:    false,
+			wantHost:  "admin.example.org",
+		},
+		{
+			name:     "wildcard plus apex prefers apex",
+			dns:      []string{"*.example.org", "example.org"},
+			public:   true,
+			wantHost: "example.org",
+		},
+		{
+			name:     "wildcard only synthesizes valid hostname",
+			dns:      []string{"*.example.org"},
+			caSigned: true,
+			public:   false,
+			wantHost: "panel.example.org",
+		},
+		{
+			name:     "IPv4 SAN verified over TLS",
+			ips:      []net.IP{net.ParseIP("203.0.113.5")},
+			public:   true,
+			wantHost: "203.0.113.5",
+		},
+		{
+			name:     "IPv6 SAN verified over TLS",
+			ips:      []net.IP{net.ParseIP("2001:db8::1")},
+			public:   true,
+			wantHost: "2001:db8::1",
+		},
+		{
+			name:     "loopback preferred over domain for tunnel",
+			dns:      []string{"panel.example.org"},
+			ips:      []net.IP{net.ParseIP("127.0.0.1")},
+			public:   false,
+			wantHost: "127.0.0.1",
+		},
+		{
+			name:     "domain preferred over loopback for public",
+			dns:      []string{"panel.example.org"},
+			ips:      []net.IP{net.ParseIP("127.0.0.1")},
+			public:   true,
+			wantHost: "panel.example.org",
+		},
+		{
+			name:     "localhost preferred over external domain for tunnel",
+			dns:      []string{"panel.example.org", "localhost"},
+			public:   false,
+			wantHost: "localhost",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var certPEM []byte
+			var tlsCert tls.Certificate
+			var parsed *x509.Certificate
+			if tt.caSigned {
+				certPEM, tlsCert, parsed = makeTestCert(t, tt.dns, tt.ips, caCert, caKey)
+			} else {
+				certPEM, tlsCert, parsed = makeTestCert(t, tt.dns, tt.ips, nil, nil)
+			}
+
+			tlsCfg, host, err := panelTLSConfig(certPEM, tt.webDomain, tt.public)
+			if err != nil {
+				t.Fatalf("panelTLSConfig error: %v", err)
+			}
+			if host != tt.wantHost {
+				t.Fatalf("host = %q, want %q", host, tt.wantHost)
+			}
+			if err := parsed.VerifyHostname(host); err != nil {
+				t.Fatalf("selected host %q failed VerifyHostname: %v", host, err)
+			}
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.webDomain != "" && r.Host != tt.wantHost {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>ok</html>"))
+			}))
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
+			srv.StartTLS()
+			defer srv.Close()
+
+			client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}, Timeout: 2 * time.Second}
+			req, err := http.NewRequest(http.MethodGet, srv.URL+"/panel/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = host
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("TLS request failed for %s: %v", host, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+		})
+	}
+
+	t.Run("rejects webDomain mismatched with certificate", func(t *testing.T) {
+		certPEM, _, _ := makeTestCert(t, []string{"panel.example.org"}, nil, caCert, caKey)
+		if _, _, err := panelTLSConfig(certPEM, "other.example.org", true); err == nil {
+			t.Fatal("expected error when Listen Domain does not match certificate")
+		}
+		if _, _, err := panelProbeTargets(nil, "https://bad/domain", true); err == nil {
+			t.Fatal("expected error for malformed Listen Domain")
+		}
+		scheme, targets, err := panelProbeTargets(nil, "Admin.Example.ORG.", true)
+		if err != nil || scheme != "http" || len(targets) != 1 || targets[0].host != "admin.example.org" {
+			t.Fatalf("unexpected HTTP webDomain targets: scheme=%q targets=%+v err=%v", scheme, targets, err)
+		}
+	})
+
+	t.Run("rejects mismatched certificate from same CA", func(t *testing.T) {
+		expectedPEM, _, _ := makeTestCert(t, []string{"*.example.org", "panel.example.org"}, nil, caCert, caKey)
+		_, otherTLSCert, _ := makeTestCert(t, []string{"*.example.org", "panel.example.org"}, nil, caCert, caKey)
+
+		tlsCfg, _, err := panelTLSConfig(expectedPEM, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{otherTLSCert}}
+		srv.StartTLS()
+		defer srv.Close()
+
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}, Timeout: 2 * time.Second}
+		if _, err := client.Get(srv.URL); err == nil {
+			t.Fatal("expected TLS verification failure for different certificate")
+		}
+	})
+
+	t.Run("skips leading non-certificate PEM block", func(t *testing.T) {
+		certPEM, _, _ := makeTestCert(t, []string{"panel.example.org"}, nil, nil, nil)
+		combined := append(pem.EncodeToMemory(&pem.Block{Type: "COMMENT", Bytes: []byte("meta")}), certPEM...)
+		_, host, err := panelTLSConfig(combined, "", true)
+		if err != nil || host != "panel.example.org" {
+			t.Fatalf("got (%q, %v), want (%q, nil)", host, err, "panel.example.org")
+		}
+	})
+
+	t.Run("rejects certificate without usable SANs", func(t *testing.T) {
+		certPEM, _, _ := makeTestCert(t, nil, nil, nil, nil)
+		if _, _, err := panelTLSConfig(certPEM, "", true); err == nil {
+			t.Fatal("expected error for certificate without SANs")
+		}
+		if _, _, err := panelTLSConfig([]byte("not-a-cert"), "", true); err == nil {
+			t.Fatal("expected error for invalid PEM")
+		}
+	})
+}
+
+func TestFormatPanelAccess(t *testing.T) {
+	t.Run("HTTPS URLs always match certificate VerifyHostname", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			dns        []string
+			ips        []net.IP
+			webDomain  string
+			public     bool
+			wantURL    string
+			wantTunnel string
+			wantNotice string
+		}{
+			{
+				name:    "public domain cert",
+				dns:     []string{"panel.example.org"},
+				public:  true,
+				wantURL: "https://panel.example.org:3/secret/",
+			},
+			{
+				name:       "public wildcard cert without webDomain warns about DNS subdomain",
+				dns:        []string{"*.example.org"},
+				public:     true,
+				wantURL:    "https://panel.example.org:3/secret/",
+				wantNotice: "*.example.org",
+			},
+			{
+				name:      "public wildcard cert with webDomain uses webDomain without wildcard warning",
+				dns:       []string{"*.example.org"},
+				webDomain: "admin.example.org",
+				public:    true,
+				wantURL:   "https://admin.example.org:3/secret/",
+			},
+			{
+				name:       "tunnel domain cert",
+				dns:        []string{"panel.example.org"},
+				public:     false,
+				wantURL:    "https://panel.example.org:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+				wantNotice: "--resolve panel.example.org:8080:127.0.0.1",
+			},
+			{
+				name:       "tunnel wildcard cert with webDomain",
+				dns:        []string{"*.example.org"},
+				webDomain:  "admin.example.org",
+				public:     false,
+				wantURL:    "https://admin.example.org:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+				wantNotice: "--resolve admin.example.org:8080:127.0.0.1",
+			},
+			{
+				name:       "tunnel wildcard cert",
+				dns:        []string{"*.example.org"},
+				public:     false,
+				wantURL:    "https://panel.example.org:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+				wantNotice: "--resolve panel.example.org:8080:127.0.0.1",
+			},
+			{
+				name:       "tunnel public IP cert",
+				ips:        []net.IP{net.ParseIP("203.0.113.5")},
+				public:     false,
+				wantURL:    "https://203.0.113.5:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+				wantNotice: "--connect-to 203.0.113.5:8080:127.0.0.1:8080",
+			},
+			{
+				name:       "tunnel IPv6 cert",
+				ips:        []net.IP{net.ParseIP("2001:db8::1")},
+				public:     false,
+				wantURL:    "https://[2001:db8::1]:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+				wantNotice: "--connect-to [2001:db8::1]:8080:127.0.0.1:8080",
+			},
+			{
+				name:       "tunnel loopback IPv4 cert needs no notice",
+				ips:        []net.IP{net.ParseIP("127.0.0.1")},
+				public:     false,
+				wantURL:    "https://127.0.0.1:8080/secret/",
+				wantTunnel: "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+			},
+			{
+				name:       "tunnel loopback IPv6 cert binds ::1",
+				ips:        []net.IP{net.ParseIP("::1")},
+				public:     false,
+				wantURL:    "https://[::1]:8080/secret/",
+				wantTunnel: "ssh -N -L [::1]:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+			},
+			{
+				name:       "tunnel localhost cert binds localhost",
+				dns:        []string{"localhost"},
+				public:     false,
+				wantURL:    "https://localhost:8080/secret/",
+				wantTunnel: "ssh -N -L localhost:8080:127.0.0.1:3 -p 2222 root@203.0.113.5",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, cert := makeTestCert(t, tc.dns, tc.ips, nil, nil)
+				candidates, err := selectPanelCertCandidates(cert, tc.webDomain, tc.public)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := candidates[0]
+				tunnel, panelURL, notice := formatPanelAccess(tc.public, "https", c.host, c.wildcard, "203.0.113.5", "2222", "root", "secret", enMsgs)
+				if panelURL != tc.wantURL {
+					t.Fatalf("panelURL = %q, want %q", panelURL, tc.wantURL)
+				}
+				if tunnel != tc.wantTunnel {
+					t.Fatalf("tunnel = %q, want %q", tunnel, tc.wantTunnel)
+				}
+				if tc.wantNotice == "" && notice != "" {
+					t.Fatalf("unexpected notice %q", notice)
+				}
+				if tc.wantNotice != "" && !strings.Contains(notice, tc.wantNotice) {
+					t.Fatalf("notice %q missing %q", notice, tc.wantNotice)
+				}
+				u, err := url.Parse(panelURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cert.VerifyHostname(u.Hostname()); err != nil {
+					t.Fatalf("URL hostname %q failed VerifyHostname: %v", u.Hostname(), err)
+				}
+			})
+		}
+	})
+
+	t.Run("HTTP public and tunnel with and without webDomain", func(t *testing.T) {
+		tunnel, panelURL, notice := formatPanelAccess(true, "http", "", "", "203.0.113.5", "2222", "root", "secret", ruMsgs)
+		if tunnel != "" || panelURL != "http://203.0.113.5:3/secret/" || notice != ruMsgs.PanelSecurityNotice {
+			t.Fatalf("unexpected public HTTP result: tunnel=%q url=%q notice=%q", tunnel, panelURL, notice)
+		}
+		tunnel, panelURL, notice = formatPanelAccess(false, "http", "", "", "203.0.113.5", "2222", "root", "secret", ruMsgs)
+		if tunnel != "ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p 2222 root@203.0.113.5" || panelURL != "http://127.0.0.1:8080/secret/" || notice != "" {
+			t.Fatalf("unexpected tunnel HTTP result: tunnel=%q url=%q notice=%q", tunnel, panelURL, notice)
+		}
+		tunnel, panelURL, notice = formatPanelAccess(true, "http", "admin.example.org", "", "203.0.113.5", "2222", "root", "secret", ruMsgs)
+		if tunnel != "" || panelURL != "http://admin.example.org:3/secret/" || notice != ruMsgs.PanelSecurityNotice {
+			t.Fatalf("unexpected public HTTP webDomain result: tunnel=%q url=%q notice=%q", tunnel, panelURL, notice)
+		}
+		tunnel, panelURL, notice = formatPanelAccess(false, "http", "admin.example.org", "", "203.0.113.5", "2222", "root", "secret", enMsgs)
+		if panelURL != "http://admin.example.org:8080/secret/" || !strings.Contains(notice, "--resolve admin.example.org:8080:127.0.0.1") {
+			t.Fatalf("unexpected tunnel HTTP webDomain result: url=%q notice=%q", panelURL, notice)
+		}
+	})
+}
+
+func TestParseServiceActiveState(t *testing.T) {
+	exitErr := errors.New("exit status")
+	tests := []struct {
+		name       string
+		stdout     string
+		stderr     string
+		exitCode   int
+		err        error
+		wantActive bool
+		wantErr    bool
+	}{
+		{"active", "active\n", "", 0, nil, true, false},
+		{"inactive exit 3", "inactive\n", "", 3, exitErr, false, false},
+		{"failed exit 3", "failed\n", "", 3, exitErr, false, false},
+		{"inactive exit 4", "inactive\n", "", 4, exitErr, false, false},
+		{"bus error exit 1", "", "Failed to connect to bus: No such file or directory\n", 1, exitErr, false, true},
+		{"empty stdout exit 3", "", "", 3, exitErr, false, true},
+		{"activating exit 3", "activating\n", "", 3, exitErr, false, true},
+		{"deactivating exit 3", "deactivating\n", "", 3, exitErr, false, true},
+		{"reloading exit 0", "reloading\n", "", 0, nil, false, true},
+		{"missing binary", "", "", 0, exec.ErrNotFound, false, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			active, err := parseServiceActiveState(tt.stdout, tt.stderr, tt.exitCode, tt.err)
+			if active != tt.wantActive || (err != nil) != tt.wantErr {
+				t.Fatalf("got (%v, %v), want (%v, err=%v)", active, err, tt.wantActive, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseServiceEnabledState(t *testing.T) {
+	exitErr := errors.New("exit status")
+	tests := []struct {
+		name        string
+		stdout      string
+		stderr      string
+		exitCode    int
+		err         error
+		wantEnabled bool
+		wantErr     bool
+	}{
+		{"enabled", "enabled\n", "", 0, nil, true, false},
+		{"enabled-runtime", "enabled-runtime\n", "", 0, nil, true, false},
+		{"static", "static\n", "", 0, nil, true, false},
+		{"indirect", "indirect\n", "", 0, nil, true, false},
+		{"disabled exit 1", "disabled\n", "", 1, exitErr, false, false},
+		{"masked exit 1", "masked\n", "", 1, exitErr, false, false},
+		{"not-found exit 4", "not-found\n", "", 4, exitErr, false, false},
+		{"bus error exit 1", "", "Failed to connect to bus\n", 1, exitErr, false, true},
+		{"unknown state exit 0", "weird\n", "", 0, nil, false, true},
+		{"missing binary", "", "", 0, exec.ErrNotFound, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enabled, err := parseServiceEnabledState(tt.stdout, tt.stderr, tt.exitCode, tt.err)
+			if enabled != tt.wantEnabled || (err != nil) != tt.wantErr {
+				t.Fatalf("got (%v, %v), want (%v, err=%v)", enabled, err, tt.wantEnabled, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseSQLiteDumpSettingAndEnvFile(t *testing.T) {
+	dump := strings.Join([]string{
+		`PRAGMA foreign_keys=OFF;`,
+		`BEGIN TRANSACTION;`,
+		`INSERT INTO "settings" VALUES(1,'webListen','127.0.0.1');`,
+		`INSERT INTO "settings" VALUES(2,'webDomain','admin.example.org');`,
+		`INSERT INTO settings VALUES(3,'note','it''s quoted');`,
+		`INSERT INTO "settings" VALUES(4,'emptyNull',NULL);`,
+		`COMMIT;`,
+	}, "\n")
+	if v, ok := parseSQLiteDumpSetting(dump, "webDomain"); !ok || v != "admin.example.org" {
+		t.Fatalf("webDomain = (%q, %v)", v, ok)
+	}
+	if v, ok := parseSQLiteDumpSetting(dump, "note"); !ok || v != "it's quoted" {
+		t.Fatalf("note = (%q, %v)", v, ok)
+	}
+	if v, ok := parseSQLiteDumpSetting(dump, "emptyNull"); !ok || v != "" {
+		t.Fatalf("emptyNull = (%q, %v)", v, ok)
+	}
+	if _, ok := parseSQLiteDumpSetting(dump, "missing"); ok {
+		t.Fatal("expected missing key not to be found")
+	}
+
+	vars := parseEnvFileVars("# comment\nexport XUI_DB_FOLDER=\"/custom/x-ui\"\nXUI_DB_TYPE='postgres'\n")
+	if vars["XUI_DB_FOLDER"] != "/custom/x-ui" || vars["XUI_DB_TYPE"] != "postgres" {
+		t.Fatalf("unexpected env vars: %+v", vars)
+	}
+}
+
+func TestSanitizePostgresDSNAndPgpass(t *testing.T) {
+	t.Run("URI userinfo password with special chars", func(t *testing.T) {
+		raw := "postgres://xui:s3cr%3A3t%5Cpw@db.internal:5432/xui?sslmode=disable"
+		sanitized, pw, hasPW, err := sanitizePostgresDSN(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasPW || pw != `s3cr:3t\pw` {
+			t.Fatalf("got (hasPW=%v, pw=%q)", hasPW, pw)
+		}
+		if strings.Contains(sanitized, "s3cr") || !strings.Contains(sanitized, "postgres://xui@db.internal:5432/xui?sslmode=disable") {
+			t.Fatalf("unexpected sanitized URI: %q", sanitized)
+		}
+		line, err := formatPgpassLine(pw)
+		if err != nil {
+			t.Fatalf("formatPgpassLine failed: %v", err)
+		}
+		if line != "*:*:*:*:s3cr\\:3t\\\\pw\n" {
+			t.Fatalf("pgpass line = %q", line)
+		}
+	})
+
+	t.Run("URI query password stripped and sslmode kept", func(t *testing.T) {
+		raw := "postgresql://xui@db.internal:5432/xui?password=mySecret&sslmode=require"
+		sanitized, pw, hasPW, err := sanitizePostgresDSN(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasPW || pw != "mySecret" {
+			t.Fatalf("got (hasPW=%v, pw=%q)", hasPW, pw)
+		}
+		if strings.Contains(sanitized, "mySecret") || strings.Contains(sanitized, "password=") || !strings.Contains(sanitized, "sslmode=require") {
+			t.Fatalf("unexpected sanitized URI: %q", sanitized)
+		}
+	})
+
+	t.Run("URI without password", func(t *testing.T) {
+		raw := "postgres://xui@127.0.0.1:5432/xui?sslmode=disable"
+		sanitized, pw, hasPW, err := sanitizePostgresDSN(raw)
+		if err != nil || hasPW || pw != "" || sanitized != raw {
+			t.Fatalf("got (%q, %q, %v, %v)", sanitized, pw, hasPW, err)
+		}
+	})
+
+	t.Run("libpq unquoted password", func(t *testing.T) {
+		raw := "host=127.0.0.1 port=5432 user=xui password=topsecret dbname=xui"
+		sanitized, pw, hasPW, err := sanitizePostgresDSN(raw)
+		if err != nil || !hasPW || pw != "topsecret" {
+			t.Fatalf("got (%q, %q, %v, %v)", sanitized, pw, hasPW, err)
+		}
+		if strings.Contains(sanitized, "topsecret") || strings.Contains(sanitized, "password=") {
+			t.Fatalf("password leaked in sanitized DSN: %q", sanitized)
+		}
+		if sanitized != "host=127.0.0.1 port=5432 user=xui dbname=xui" {
+			t.Fatalf("unexpected sanitized DSN: %q", sanitized)
+		}
+	})
+
+	t.Run("libpq single-quoted password with escapes", func(t *testing.T) {
+		raw := `host='127.0.0.1' user='xui' password='a \'b:c\\d' dbname='xui'`
+		sanitized, pw, hasPW, err := sanitizePostgresDSN(raw)
+		if err != nil || !hasPW || pw != `a 'b:c\d` {
+			t.Fatalf("got (%q, %q, %v, %v)", sanitized, pw, hasPW, err)
+		}
+		if strings.Contains(sanitized, "password=") || strings.Contains(sanitized, "b:c") {
+			t.Fatalf("password leaked in sanitized DSN: %q", sanitized)
+		}
+	})
+
+	t.Run("malformed DSN errors never leak secret", func(t *testing.T) {
+		for _, bad := range []string{
+			"postgres://xui:LeakCheck123@bad host/db",
+			"host=127.0.0.1 password='LeakCheck123",
+		} {
+			_, _, _, err := sanitizePostgresDSN(bad)
+			if err == nil {
+				t.Fatalf("expected error for %q", bad)
+			}
+			if strings.Contains(err.Error(), "LeakCheck123") {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		}
+		if _, err := formatPgpassLine("bad\npass"); err == nil {
+			t.Fatal("expected error for newline in password")
 		}
 	})
 }

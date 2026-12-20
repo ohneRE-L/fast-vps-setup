@@ -3,12 +3,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -663,14 +668,24 @@ func holdPanelStart(guard string) error {
 	return run("systemctl", "daemon-reload")
 }
 
-func setupPanel(user, pass, path string, public bool) (bool, error) {
-	return configurePanel(panelStartGuard, install3xUIOfficial, func() (bool, error) {
+func setupPanel(user, pass, path string, public bool) (saved bool, scheme, host, wildcard string, err error) {
+	if _, err := exec.LookPath("ss"); err != nil {
+		if err := aptInstall("iproute2"); err != nil {
+			return false, "", "", "", fmt.Errorf("install socket inspection tool: %w", err)
+		}
+	}
+	saved, err = configurePanel(panelStartGuard, install3xUIOfficial, func() (bool, error) {
 		fmt.Println("\n" + T.Finalizing)
 		return finalConfig(user, pass, path, public)
+	}, func() error {
+		var err error
+		scheme, host, wildcard, err = restartPanel(path, public)
+		return err
 	})
+	return saved, scheme, host, wildcard, err
 }
 
-func configurePanel(guard string, install func() error, configure func() (bool, error)) (saved bool, err error) {
+func configurePanel(guard string, install func() error, configure func() (bool, error), start func() error) (saved bool, err error) {
 	if err := holdPanelStart(guard); err != nil {
 		return false, fmt.Errorf("hold x-ui startup: %w", err)
 	}
@@ -680,7 +695,11 @@ func configurePanel(guard string, install func() error, configure func() (bool, 
 		}
 	}()
 	// An existing listener must stop before the installer changes its settings.
-	if isServiceActive("x-ui.service") {
+	active, err := isServiceActive("x-ui.service")
+	if err != nil {
+		return false, err
+	}
+	if active {
 		if err := run("systemctl", "stop", "x-ui.service"); err != nil {
 			return false, err
 		}
@@ -696,7 +715,7 @@ func configurePanel(guard string, install func() error, configure func() (bool, 
 		return saved, err
 	}
 	if err = run("systemctl", "daemon-reload"); err == nil {
-		err = restartPanel()
+		err = start()
 	}
 	if err != nil {
 		holdErr := holdPanelStart(guard)
@@ -780,21 +799,400 @@ func finalConfig(user, pass, path string, public bool) (bool, error) {
 	return saved, nil
 }
 
-func restartPanel() error {
-	if err := run("systemctl", "restart", "x-ui"); err != nil {
-		return err
-	}
-	for i := 0; i < 20; i++ {
-		conn, err := net.DialTimeout("tcp", "127.0.0.1:3", 250*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			if isServiceActive("x-ui") {
-				return nil
+func xuiDatabaseConfig() (dbFolder, dbType, dbDSN string) {
+	merged := make(map[string]string)
+	for _, envPath := range []string{"/etc/default/x-ui", "/etc/conf.d/x-ui", "/etc/sysconfig/x-ui"} {
+		data, err := os.ReadFile(envPath)
+		if err != nil {
+			continue
+		}
+		for k, v := range parseEnvFileVars(string(data)) {
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
 			}
 		}
-		time.Sleep(250 * time.Millisecond)
 	}
-	return fmt.Errorf("x-ui service or panel listener on port 3 is unavailable")
+	get := func(key string) string {
+		if v, ok := os.LookupEnv(key); ok {
+			return strings.TrimSpace(v)
+		}
+		return strings.TrimSpace(merged[key])
+	}
+	dbFolder = get("XUI_DB_FOLDER")
+	if dbFolder == "" {
+		dbFolder = "/etc/x-ui"
+	}
+	switch strings.ToLower(get("XUI_DB_TYPE")) {
+	case "postgres", "postgresql", "pg":
+		dbType = "postgres"
+	default:
+		dbType = "sqlite"
+	}
+	dbDSN = get("XUI_DB_DSN")
+	return dbFolder, dbType, dbDSN
+}
+
+const panelDBQueryTimeout = 5 * time.Second
+
+func formatCmdFailure(err error, ctx context.Context, stderr string, secrets ...string) string {
+	msg := redactSensitiveArgs(strings.TrimSpace(stderr), secrets...)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if msg != "" {
+			return fmt.Sprintf("timed out after %s (%s)", panelDBQueryTimeout, msg)
+		}
+		return fmt.Sprintf("timed out after %s", panelDBQueryTimeout)
+	}
+	if msg != "" {
+		return fmt.Sprintf("%v (%s)", err, msg)
+	}
+	return err.Error()
+}
+
+func queryPostgresWebDomain(rawDSN string) (string, error) {
+	if strings.TrimSpace(rawDSN) == "" {
+		return "", fmt.Errorf("x-ui PostgreSQL backend is enabled (XUI_DB_TYPE=postgres) but XUI_DB_DSN is empty")
+	}
+	sanitizedDSN, password, hasPassword, err := sanitizePostgresDSN(rawDSN)
+	if err != nil {
+		return "", err
+	}
+	psqlPath, err := exec.LookPath("psql")
+	if err != nil {
+		return "", fmt.Errorf("cannot read x-ui PostgreSQL settings: psql not found: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp("", "fast-vps-pg-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp dir for PGPASSFILE: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	baseEnv := os.Environ()
+	env := make([]string, 0, len(baseEnv)+2)
+	for _, entry := range baseEnv {
+		if strings.HasPrefix(entry, "PGPASSWORD=") || strings.HasPrefix(entry, "PGPASSFILE=") || strings.HasPrefix(entry, "PGCONNECT_TIMEOUT=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, "PGCONNECT_TIMEOUT=5")
+
+	if hasPassword {
+		line, err := formatPgpassLine(password)
+		if err != nil {
+			return "", err
+		}
+		pgpassPath := filepath.Join(tmpDir, "pgpass")
+		f, err := os.OpenFile(pgpassPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return "", fmt.Errorf("create PGPASSFILE: %w", err)
+		}
+		chmodErr := f.Chmod(0600)
+		_, writeErr := f.WriteString(line)
+		closeErr := f.Close()
+		if err := errors.Join(chmodErr, writeErr, closeErr); err != nil {
+			return "", fmt.Errorf("write PGPASSFILE: %w", err)
+		}
+		env = append(env, "PGPASSFILE="+pgpassPath)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, psqlPath, "-d", sanitizedDSN, "-w", "-X", "-A", "-t", "-q", "-c", "SELECT value FROM settings WHERE key='webDomain' LIMIT 1")
+	cmd.Env = env
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("query x-ui PostgreSQL webDomain failed: %s", formatCmdFailure(err, ctx, stderr.String(), password, rawDSN))
+	}
+	return normalizePanelDomain(stdout.String())
+}
+
+func readPanelWebDomain(cliSettings map[string]string) (string, error) {
+	if raw, ok := cliSettings["webDomain"]; ok {
+		return normalizePanelDomain(raw)
+	}
+	dbFolder, dbType, dbDSN := xuiDatabaseConfig()
+	if dbType == "postgres" {
+		return queryPostgresWebDomain(dbDSN)
+	}
+
+	dbPath := filepath.Join(dbFolder, "x-ui.db")
+	fi, statErr := os.Stat(dbPath)
+	if statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("cannot access x-ui SQLite database %s: %w", dbPath, statErr)
+		}
+		if fileExists("/usr/local/x-ui/x-ui") {
+			ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+			defer cancel()
+			if out, err := exec.CommandContext(ctx, "/usr/local/x-ui/x-ui", "setting", "-show").Output(); err == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					if name, value, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && name == "webDomain" {
+						return normalizePanelDomain(value)
+					}
+				}
+			}
+		}
+		return "", nil
+	}
+	if fi.IsDir() {
+		return "", fmt.Errorf("x-ui SQLite database path %s is a directory", dbPath)
+	}
+
+	var readerErrs []string
+	if py, err := exec.LookPath("python3"); err == nil {
+		const pyQuery = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(\"SELECT value FROM settings WHERE key='webDomain' LIMIT 1\").fetchone(); sys.stdout.write(r[0] if r and r[0] else '')"
+		ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, py, "-c", pyQuery, dbPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		if runErr == nil {
+			cancel()
+			return normalizePanelDomain(stdout.String())
+		}
+		readerErrs = append(readerErrs, "python3: "+formatCmdFailure(runErr, ctx, stderr.String()))
+		cancel()
+	}
+	if sq, err := exec.LookPath("sqlite3"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, sq, dbPath, "SELECT value FROM settings WHERE key='webDomain' LIMIT 1;")
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		if runErr == nil {
+			cancel()
+			return normalizePanelDomain(stdout.String())
+		}
+		readerErrs = append(readerErrs, "sqlite3: "+formatCmdFailure(runErr, ctx, stderr.String()))
+		cancel()
+	}
+	if fileExists("/usr/local/x-ui/x-ui") {
+		tmpDir, err := os.MkdirTemp("", "fast-vps-xui-*")
+		if err != nil {
+			readerErrs = append(readerErrs, "x-ui migrate-db: "+err.Error())
+		} else {
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+			dumpPath := filepath.Join(tmpDir, "dump.sql")
+			ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+			var stderr bytes.Buffer
+			cmd := exec.CommandContext(ctx, "/usr/local/x-ui/x-ui", "migrate-db", "--src", dbPath, "--dump", dumpPath)
+			cmd.Stderr = &stderr
+			runErr := cmd.Run()
+			if runErr != nil {
+				readerErrs = append(readerErrs, "x-ui migrate-db: "+formatCmdFailure(runErr, ctx, stderr.String()))
+				cancel()
+			} else {
+				cancel()
+				data, readErr := os.ReadFile(dumpPath)
+				if readErr != nil {
+					readerErrs = append(readerErrs, "x-ui migrate-db: "+readErr.Error())
+				} else if !strings.Contains(string(data), "COMMIT;") {
+					readerErrs = append(readerErrs, "x-ui migrate-db: incomplete SQL dump")
+				} else {
+					val, _ := parseSQLiteDumpSetting(string(data), "webDomain")
+					return normalizePanelDomain(val)
+				}
+			}
+		}
+	}
+	if len(readerErrs) == 0 {
+		return "", fmt.Errorf("cannot read x-ui SQLite settings from %s: no SQLite reader (python3, sqlite3, or x-ui migrate-db) is available", dbPath)
+	}
+	return "", fmt.Errorf("cannot read x-ui SQLite settings from %s: %s", dbPath, strings.Join(readerErrs, "; "))
+}
+
+func newPanelHTTPClient(tlsCfg *tls.Config) (*http.Client, *http.Transport) {
+	// Use a direct connection and refuse redirects so the panel path stays local.
+	transport := &http.Transport{TLSClientConfig: tlsCfg}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, transport
+}
+
+func panelReadinessTargets(public bool) (string, []panelProbeTarget, error) {
+	output, err := exec.Command("/usr/local/x-ui/x-ui", "setting", "-getCert").Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("read x-ui certificate settings: %w", err)
+	}
+	cliSettings := make(map[string]string, 3)
+	for _, line := range strings.Split(string(output), "\n") {
+		name, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok && (name == "cert" || name == "key" || name == "webDomain") {
+			cliSettings[name] = strings.TrimSpace(value)
+		}
+	}
+	certPath, hasCert := cliSettings["cert"]
+	keyPath, hasKey := cliSettings["key"]
+	if !hasCert || !hasKey || (certPath == "") != (keyPath == "") {
+		return "", nil, fmt.Errorf("x-ui did not report complete TLS settings")
+	}
+	webDomain, err := readPanelWebDomain(cliSettings)
+	if err != nil {
+		return "", nil, err
+	}
+	var certPEM []byte
+	if certPath != "" {
+		certPEM, err = os.ReadFile(certPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("read x-ui certificate: %w", err)
+		}
+	}
+	return panelProbeTargets(certPEM, webDomain, public)
+}
+
+func panelOwnsListener(listeners []byte, pid, port string, public bool) bool {
+	if !isValidPort(port) || pid == "" {
+		return false
+	}
+	owner := "(\"x-ui\",pid=" + pid + ",fd="
+	var matched bool
+	for _, row := range strings.Split(string(listeners), "\n") {
+		fields := strings.Fields(row)
+		if len(fields) < 4 || fields[0] != "LISTEN" {
+			continue
+		}
+		host, actualPort, err := net.SplitHostPort(fields[3])
+		if err != nil || actualPort != port {
+			continue
+		}
+		expectedAddress := host == "127.0.0.1"
+		if public {
+			expectedAddress = host == "0.0.0.0" || host == "*" || host == "::"
+		}
+		if len(fields) < 6 || !strings.Contains(strings.Join(fields[5:], " "), owner) || !expectedAddress {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
+type panelHTTPStatusError struct {
+	code        int
+	contentType string
+}
+
+func (e *panelHTTPStatusError) Error() string {
+	return fmt.Sprintf("x-ui web endpoint returned HTTP %d (%s)", e.code, e.contentType)
+}
+
+func probePanelPage(client *http.Client, rawURL, host string) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	probeHost := host
+	if probeHost == "" {
+		probeHost = "127.0.0.1"
+	}
+	if ip := net.ParseIP(probeHost); ip != nil && ip.To4() == nil {
+		port := "3"
+		if u, err := url.Parse(rawURL); err == nil && u.Port() != "" {
+			port = u.Port()
+		}
+		req.Host = net.JoinHostPort(probeHost, port)
+	} else {
+		req.Host = probeHost
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// Avoid printing the secret web base path from url.Error.
+		return fmt.Errorf("x-ui web endpoint is unavailable")
+	}
+	defer resp.Body.Close()
+	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != http.StatusOK || contentType != "text/html" {
+		return &panelHTTPStatusError{code: resp.StatusCode, contentType: contentType}
+	}
+	return nil
+}
+
+func restartPanel(path string, public bool) (string, string, string, error) {
+	scheme, targets, err := panelReadinessTargets(public)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := run("systemctl", "restart", "x-ui"); err != nil {
+		return "", "", "", err
+	}
+	endpointURL := scheme + "://127.0.0.1:3/" + path + "/"
+	var readinessErr error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		var matched panelProbeTarget
+		matched, readinessErr = checkPanelReadinessTargets(targets, endpointURL, public)
+		if readinessErr == nil {
+			return scheme, matched.host, matched.wildcard, nil
+		}
+	}
+	return "", "", "", fmt.Errorf("x-ui not ready: %w", readinessErr)
+}
+
+func checkPanelProcessAndSocket(public bool) error {
+	out, err := exec.Command("systemctl", "show", "-p", "MainPID", "--value", "x-ui").Output()
+	pid := strings.TrimSpace(string(out))
+	n, pidErr := strconv.Atoi(pid)
+	if err != nil || pidErr != nil || n <= 0 {
+		return fmt.Errorf("x-ui has no running main process")
+	}
+	listeners, err := exec.Command("ss", "-H", "-ltnp", "sport", "=", ":3").Output()
+	if err != nil || !panelOwnsListener(listeners, pid, "3", public) {
+		return fmt.Errorf("x-ui does not own the expected listener on port 3")
+	}
+	return nil
+}
+
+func checkPanelServiceActive() error {
+	active, err := isServiceActive("x-ui")
+	if err != nil {
+		return err
+	}
+	if !active {
+		return fmt.Errorf("x-ui service is not active")
+	}
+	return nil
+}
+
+func checkPanelReadinessTargets(targets []panelProbeTarget, rawURL string, public bool) (panelProbeTarget, error) {
+	if err := checkPanelProcessAndSocket(public); err != nil {
+		return panelProbeTarget{}, err
+	}
+	var lastErr error
+	for _, target := range targets {
+		client, transport := newPanelHTTPClient(target.tlsCfg)
+		err := probePanelPage(client, rawURL, target.host)
+		transport.CloseIdleConnections()
+		if err == nil {
+			if err := checkPanelServiceActive(); err != nil {
+				return panelProbeTarget{}, err
+			}
+			return target, nil
+		}
+		lastErr = err
+		var statusErr *panelHTTPStatusError
+		if !errors.As(err, &statusErr) {
+			break
+		}
+	}
+	return panelProbeTarget{}, lastErr
+}
+
+func checkPanelReadiness(client *http.Client, rawURL, host string, public bool) error {
+	if err := checkPanelProcessAndSocket(public); err != nil {
+		return err
+	}
+	if err := probePanelPage(client, rawURL, host); err != nil {
+		return err
+	}
+	return checkPanelServiceActive()
 }
 
 func getOptimalTCPBufferMax() int {
@@ -894,18 +1292,38 @@ func installFail2Ban(sshPort string) {
 		log.Printf("⚠️ Failed to create /etc/fail2ban/jail.d: %v\n", err)
 		return
 	}
-	if err := configureFail2BanSSH("/etc/fail2ban/jail.d/sshd.local", sshPort); err != nil {
+	if err := configureFail2BanSSH("/etc/fail2ban/jail.d/sshd.local", sshPort, true); err != nil {
 		failStep()
 		log.Printf("⚠️ Failed to configure Fail2Ban: %v", err)
 	}
 }
 
-func configureFail2BanSSH(jailPath, sshPort string) error {
+func configureFail2BanSSH(jailPath, sshPort string, install bool) error {
 	existing, err := os.ReadFile(jailPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !(install && errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
-	config := ensureFail2BanSSHDConfig(string(existing), sshPort)
+	var config string
+	if install {
+		config = ensureFail2BanSSHDConfig(string(existing), sshPort)
+	} else {
+		config, _ = updateFail2BanSSHPort(string(existing), sshPort)
+		if config == string(existing) {
+			return nil
+		}
+	}
+	wasActive, err := isServiceActive("fail2ban")
+	if err != nil {
+		return err
+	}
+	wasEnabled := false
+	if install {
+		wasEnabled, err = isServiceEnabled("fail2ban")
+		if err != nil {
+			return err
+		}
+	}
+
 	var rb fileRollback
 	if config != string(existing) {
 		if err := rb.WriteFile(jailPath, []byte(config), 0644); err != nil {
@@ -915,43 +1333,41 @@ func configureFail2BanSSH(jailPath, sshPort string) error {
 	if err := run("fail2ban-client", "-t"); err != nil {
 		return errors.Join(err, rb.Rollback())
 	}
-	if err := run("systemctl", "enable", "fail2ban"); err != nil {
-		return errors.Join(err, rb.Rollback())
+	enabledChanged := false
+	if install && !wasEnabled {
+		if err := run("systemctl", "enable", "fail2ban"); err != nil {
+			var disableErr error
+			if nowEnabled, stateErr := isServiceEnabled("fail2ban"); stateErr != nil {
+				disableErr = errors.Join(stateErr, run("systemctl", "disable", "fail2ban"))
+			} else if nowEnabled {
+				disableErr = run("systemctl", "disable", "fail2ban")
+			}
+			return errors.Join(err, disableErr, rb.Rollback())
+		}
+		enabledChanged = true
 	}
-	wasActive := isServiceActive("fail2ban")
+	if !install && !wasActive {
+		return nil
+	}
 	if err := run("systemctl", "restart", "fail2ban"); err != nil {
+		var rollbackErrs []error
+		if enabledChanged {
+			rollbackErrs = append(rollbackErrs, run("systemctl", "disable", "fail2ban"))
+		}
 		if restoreErr := rb.Rollback(); restoreErr != nil {
-			return errors.Join(err, restoreErr)
+			rollbackErrs = append(rollbackErrs, restoreErr)
+		} else if wasActive {
+			rollbackErrs = append(rollbackErrs, run("systemctl", "restart", "fail2ban"))
 		}
-		if wasActive {
-			return errors.Join(err, run("systemctl", "restart", "fail2ban"))
-		}
-		return err
+		return errors.Join(append([]error{err}, rollbackErrs...)...)
 	}
 	return nil
 }
 
 func syncFail2BanSSHPort(sshPort string) {
-	jailPath := "/etc/fail2ban/jail.d/sshd.local"
-	data, err := os.ReadFile(jailPath)
-	if err != nil {
-		warnStep()
-		log.Printf("⚠️ Cannot read %s: %v", jailPath, err)
-		return
-	}
-	updated, changed := updateFail2BanSSHPort(string(data), sshPort)
-	if !changed {
-		return
-	}
-	if err := os.WriteFile(jailPath, []byte(updated), 0644); err != nil {
+	if err := configureFail2BanSSH("/etc/fail2ban/jail.d/sshd.local", sshPort, false); err != nil {
 		failStep()
-		log.Printf("⚠️ Failed to update SSH port in %s: %v\n", jailPath, err)
-		return
-	}
-	if isServiceActive("fail2ban") {
-		if err := run("systemctl", "restart", "fail2ban"); err != nil {
-			failStep()
-		}
+		log.Printf("⚠️ Failed to sync Fail2Ban SSH port: %v", err)
 	}
 }
 

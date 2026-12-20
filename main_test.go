@@ -3,8 +3,11 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -311,7 +314,7 @@ exit 0
 					return true, failure
 				}
 				return true, nil
-			})
+			}, func() error { return run("systemctl", "restart", "x-ui") })
 			if err == nil || !strings.Contains(err.Error(), guard) || saved != (stage != "installer") {
 				t.Fatalf("unexpected result: saved=%v, err=%v", saved, err)
 			}
@@ -325,7 +328,21 @@ exit 0
 
 func TestConfigureFail2BanSSH(t *testing.T) {
 	const before = "# local settings\n[sshd]\nenabled = false\nbackend = polling\nport = 22\nbanaction = custom\nignoreip = 192.0.2.40\n\n[custom]\nfilter = custom\n"
-	for _, stage := range []string{"success", "validation", "enable", "restart"} {
+	for _, stage := range []string{
+		"success",
+		"already-enabled",
+		"validation",
+		"enable",
+		"enable-partial",
+		"is-active-error",
+		"is-enabled-error",
+		"restart",
+		"restart-from-inactive",
+		"sync-inactive",
+		"sync-is-active-error",
+		"sync-validation",
+		"sync-restart",
+	} {
 		t.Run(stage, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("PATH", dir)
@@ -334,16 +351,38 @@ func TestConfigureFail2BanSSH(t *testing.T) {
 			t.Setenv("JAIL_CONFIG", path)
 			trace := filepath.Join(dir, "trace")
 			t.Setenv("TRACE", trace)
+			enabledFile := filepath.Join(dir, "enabled_state")
+			t.Setenv("ENABLED_FILE", enabledFile)
+			initEnabled := "disabled"
+			if stage == "already-enabled" {
+				initEnabled = "enabled"
+			}
+			if err := os.WriteFile(enabledFile, []byte(initEnabled+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(path, []byte(before), 0600); err != nil {
 				t.Fatal(err)
 			}
 			for name, script := range map[string]string{
-				"fail2ban-client": "echo validate >> \"$TRACE\"\n[ \"$1\" = -t ] && [ \"$FAIL_STAGE\" != validation ]\n",
+				"fail2ban-client": "echo validate >> \"$TRACE\"\n[ \"$1\" = -t ] && [ \"$FAIL_STAGE\" != validation ] && [ \"$FAIL_STAGE\" != sync-validation ]\n",
 				"systemctl": `echo "$1" >> "$TRACE"
 case "$1" in
-  is-active) echo active ;;
-  enable) [ "$FAIL_STAGE" != enable ] ;;
-  restart) if [ "$FAIL_STAGE" = restart ]; then
+  is-active)
+    if [ "$FAIL_STAGE" = sync-inactive ] || [ "$FAIL_STAGE" = restart-from-inactive ]; then echo inactive; exit 3; fi
+    if [ "$FAIL_STAGE" = sync-is-active-error ] || [ "$FAIL_STAGE" = is-active-error ]; then echo "Failed to connect to bus" >&2; exit 1; fi
+    echo active ;;
+  is-enabled)
+    if [ "$FAIL_STAGE" = is-enabled-error ]; then echo "Failed to connect to bus" >&2; exit 1; fi
+    IFS= read -r state < "$ENABLED_FILE"
+    echo "$state"
+    [ "$state" = enabled ] ;;
+  enable)
+    if [ "$FAIL_STAGE" = enable ]; then exit 1; fi
+    echo enabled > "$ENABLED_FILE"
+    if [ "$FAIL_STAGE" = enable-partial ]; then exit 1; fi ;;
+  disable)
+    echo disabled > "$ENABLED_FILE" ;;
+  restart) if [ "$FAIL_STAGE" = restart ] || [ "$FAIL_STAGE" = restart-from-inactive ] || [ "$FAIL_STAGE" = sync-restart ]; then
     while IFS= read -r line; do
       if [ "$line" = 'port = 2222' ]; then exit 1; fi
     done < "$JAIL_CONFIG"
@@ -355,28 +394,296 @@ esac
 					t.Fatal(err)
 				}
 			}
-			err := configureFail2BanSSH(path, "2222")
-			if (err == nil) != (stage == "success") {
+			err := configureFail2BanSSH(path, "2222", !strings.HasPrefix(stage, "sync-"))
+			if (err == nil) != (stage == "success" || stage == "already-enabled" || stage == "sync-inactive") {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			wantConfig, wantTrace := before, "validate\n"
+			wantConfig, wantTrace, wantEnabled := before, "", initEnabled
 			switch stage {
 			case "success":
 				wantConfig = strings.Replace(before, "port = 22\n", "port = 2222\n", 1)
-				wantTrace += "enable\nis-active\nrestart\n"
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\n"
+				wantEnabled = "enabled"
+			case "already-enabled":
+				wantConfig = strings.Replace(before, "port = 22\n", "port = 2222\n", 1)
+				wantTrace = "is-active\nis-enabled\nvalidate\nrestart\n"
+				wantEnabled = "enabled"
+			case "is-active-error":
+				wantTrace = "is-active\n"
+			case "is-enabled-error":
+				wantTrace = "is-active\nis-enabled\n"
+			case "validation":
+				wantTrace = "is-active\nis-enabled\nvalidate\n"
 			case "enable":
-				wantTrace += "enable\n"
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nis-enabled\n"
+			case "enable-partial":
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nis-enabled\ndisable\n"
 			case "restart":
-				wantTrace += "enable\nis-active\nrestart\nrestart\n"
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\ndisable\nrestart\n"
+			case "restart-from-inactive":
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\ndisable\n"
+			case "sync-inactive":
+				wantConfig = strings.Replace(before, "port = 22\n", "port = 2222\n", 1)
+				wantTrace = "is-active\nvalidate\n"
+			case "sync-is-active-error":
+				wantTrace = "is-active\n"
+			case "sync-validation":
+				wantTrace = "is-active\nvalidate\n"
+			case "sync-restart":
+				wantTrace = "is-active\nvalidate\nrestart\nrestart\n"
 			}
 			if content, err := os.ReadFile(path); err != nil || string(content) != wantConfig {
 				t.Fatalf("config = %q, err=%v", content, err)
 			}
 			if content, err := os.ReadFile(trace); err != nil || string(content) != wantTrace {
-				t.Fatalf("commands = %q, err=%v", content, err)
+				t.Fatalf("commands = %q, want %q, err=%v", content, wantTrace, err)
+			}
+			if content, err := os.ReadFile(enabledFile); err != nil || strings.TrimSpace(string(content)) != wantEnabled {
+				t.Fatalf("enabled state = %q, want %q, err=%v", content, wantEnabled, err)
 			}
 		})
 	}
+}
+
+func TestPanelOwnsListener(t *testing.T) {
+	own := "LISTEN 0 4096 127.0.0.1:3 0.0.0.0:* users:((\"x-ui\",pid=1234,fd=7))\n"
+	foreign := strings.Replace(own, "pid=1234", "pid=12345", 1)
+	wildcard := strings.Replace(own, "127.0.0.1:3", "0.0.0.0:3", 1)
+	for _, test := range []struct {
+		listeners    string
+		public, want bool
+	}{
+		{own, false, true},
+		{foreign, false, false},
+		{own + foreign, false, false},
+		{wildcard, false, false},
+		{wildcard, true, true},
+		{"", false, false},
+	} {
+		if got := panelOwnsListener([]byte(test.listeners), "1234", "3", test.public); got != test.want {
+			t.Errorf("panelOwnsListener(%q, public=%v) = %v, want %v", test.listeners, test.public, got, test.want)
+		}
+	}
+}
+
+func TestPanelReadinessRejectsForeignHTTPListener(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>login</html>"))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for name, script := range map[string]string{
+		"systemctl": "#!/bin/sh\nif [ \"$1\" = show ]; then echo 1234; else echo active; fi\n",
+		"ss":        "#!/bin/sh\nprintf 'LISTEN 0 4096 127.0.0.1:3 0.0.0.0:* users:((\"x-ui\",pid=%s,fd=7))\\n' \"$LISTENER_PID\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("LISTENER_PID", "5678")
+	if err := checkPanelReadiness(server.Client(), server.URL+"/panel/", "127.0.0.1", false); err == nil {
+		t.Fatal("foreign HTTP service passed readiness check")
+	}
+	t.Setenv("LISTENER_PID", "1234")
+	if err := checkPanelReadiness(server.Client(), server.URL+"/panel/", "127.0.0.1", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProbePanelPage(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/panel/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<html>login</html>"))
+		case "/foreign/":
+			_, _ = w.Write([]byte("unrelated response"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	for _, path := range []string{"/panel/", "/foreign/", "/missing/"} {
+		err := probePanelPage(server.Client(), server.URL+path, "panel.example")
+		if (err == nil) != (path == "/panel/") {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+}
+
+func TestPanelReadinessWildcardTLS(t *testing.T) {
+	caCert, caKey := makeTestCA(t)
+	for _, tc := range []struct {
+		name      string
+		dns       []string
+		webDomain string
+		strict    string
+		wantHost  string
+	}{
+		{"wildcard and concrete", []string{"*.example.org", "panel.example.org"}, "", "", "panel.example.org"},
+		{"wildcard only", []string{"*.example.org"}, "", "", "panel.example.org"},
+		{"wildcard with Listen Domain", []string{"*.example.org"}, "admin.example.org", "admin.example.org", "admin.example.org"},
+		{"multi-SAN with Listen Domain", []string{"example.org", "admin.example.org"}, "admin.example.org", "admin.example.org", "admin.example.org"},
+		{"multi-SAN live fallback without DB", []string{"example.org", "admin.example.org"}, "", "admin.example.org", "admin.example.org"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			certPEM, tlsCert, _ := makeTestCert(t, tc.dns, nil, caCert, caKey)
+			_, targets, err := panelProbeTargets(certPEM, tc.webDomain, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				expected := tc.strict
+				if expected == "" {
+					expected = tc.wantHost
+				}
+				if r.Host != expected {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>login</html>"))
+			}))
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
+			srv.StartTLS()
+			defer srv.Close()
+
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			for name, script := range map[string]string{
+				"systemctl": "#!/bin/sh\nif [ \"$1\" = show ]; then echo 1234; else echo active; fi\n",
+				"ss":        "#!/bin/sh\necho 'LISTEN 0 4096 0.0.0.0:3 0.0.0.0:* users:((\"x-ui\",pid=1234,fd=7))'\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			matched, err := checkPanelReadinessTargets(targets, srv.URL+"/panel/", true)
+			if err != nil {
+				t.Fatalf("readiness failed for %s: %v", tc.name, err)
+			}
+			if matched.host != tc.wantHost {
+				t.Fatalf("matched.host = %q, want %q", matched.host, tc.wantHost)
+			}
+		})
+	}
+}
+
+func TestReadPanelWebDomain(t *testing.T) {
+	t.Run("sqlite success empty and unmasked errors", func(t *testing.T) {
+		dir := t.TempDir()
+		dbFile := filepath.Join(dir, "x-ui.db")
+		if err := os.WriteFile(dbFile, []byte("sqlite"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XUI_DB_FOLDER", dir)
+		t.Setenv("XUI_DB_TYPE", "sqlite")
+		t.Setenv("PATH", dir)
+		sqliteMock := filepath.Join(dir, "sqlite3")
+		if err := os.WriteFile(sqliteMock, []byte("#!/bin/sh\necho 'Admin.Example.ORG.'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readPanelWebDomain(nil)
+		if err != nil || got != "admin.example.org" {
+			t.Fatalf("readPanelWebDomain from sqlite3 = (%q, %v), want (%q, nil)", got, err, "admin.example.org")
+		}
+		got, err = readPanelWebDomain(map[string]string{"webDomain": "cli.example.org"})
+		if err != nil || got != "cli.example.org" {
+			t.Fatalf("readPanelWebDomain from cli = (%q, %v), want (%q, nil)", got, err, "cli.example.org")
+		}
+
+		// Confirmed empty webDomain in sqlite returns ("", nil).
+		if err := os.WriteFile(sqliteMock, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err = readPanelWebDomain(nil)
+		if err != nil || got != "" {
+			t.Fatalf("empty sqlite3 = (%q, %v), want (\"\", nil)", got, err)
+		}
+
+		// Failing sqlite3 with x-ui.db present must return diagnostic error, not ("", nil).
+		if err := os.WriteFile(sqliteMock, []byte("#!/bin/sh\necho 'Error: malformed database' >&2\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPanelWebDomain(nil); err == nil || !strings.Contains(err.Error(), "malformed database") {
+			t.Fatalf("expected malformed database error, got %v", err)
+		}
+
+		// Missing all SQLite readers when x-ui.db exists must also return error.
+		if err := os.Remove(sqliteMock); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPanelWebDomain(nil); err == nil || !strings.Contains(err.Error(), "no SQLite reader") {
+			t.Fatalf("expected no SQLite reader error, got %v", err)
+		}
+	})
+
+	t.Run("postgres uses PGPASSFILE with 0600 and avoids argv password leak", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		t.Setenv("XUI_DB_TYPE", "postgres")
+		t.Setenv("XUI_DB_DSN", `postgres://xui:Secret:Pass%5C99@127.0.0.1:5432/xui?sslmode=disable`)
+		pgpassRecord := filepath.Join(dir, "pgpass_path")
+		t.Setenv("PGPASS_RECORD", pgpassRecord)
+		psqlMock := filepath.Join(dir, "psql")
+		script := `#!/bin/sh
+case "$*" in
+  *Secret*) echo "password leaked in argv" >&2; exit 91 ;;
+esac
+if [ -n "${PGPASSWORD:-}" ]; then
+  echo "PGPASSWORD must be unset" >&2
+  exit 92
+fi
+if [ -z "${PGPASSFILE:-}" ] || [ ! -f "$PGPASSFILE" ]; then
+  echo "PGPASSFILE missing" >&2
+  exit 93
+fi
+IFS= read -r line < "$PGPASSFILE"
+if [ "$line" != '*:*:*:*:Secret\:Pass\\99' ]; then
+  echo "unexpected pgpass line: $line" >&2
+  exit 94
+fi
+echo "$PGPASSFILE" > "$PGPASS_RECORD"
+echo "Admin.Example.ORG."
+`
+		if err := os.WriteFile(psqlMock, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readPanelWebDomain(nil)
+		if err != nil || got != "admin.example.org" {
+			t.Fatalf("postgres readPanelWebDomain = (%q, %v), want (%q, nil)", got, err, "admin.example.org")
+		}
+		recorded, err := os.ReadFile(pgpassRecord)
+		if err != nil {
+			t.Fatalf("missing recorded PGPASSFILE path: %v", err)
+		}
+		if _, statErr := os.Stat(strings.TrimSpace(string(recorded))); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp PGPASSFILE to be removed, stat err = %v", statErr)
+		}
+
+		// Confirmed empty webDomain in postgres returns ("", nil).
+		if err := os.WriteFile(psqlMock, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err = readPanelWebDomain(nil)
+		if err != nil || got != "" {
+			t.Fatalf("empty postgres = (%q, %v), want (\"\", nil)", got, err)
+		}
+
+		// Postgres connection failure must return redacted diagnostic error, not ("", nil).
+		if err := os.WriteFile(psqlMock, []byte("#!/bin/sh\necho 'psql: error: connection refused (Secret:Pass\\99)' >&2\nexit 2\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		_, err = readPanelWebDomain(nil)
+		if err == nil || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("expected connection refused error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "Secret:Pass") {
+			t.Fatalf("postgres error leaked password: %v", err)
+		}
+	})
 }
 
 func TestPanelSettings(t *testing.T) {

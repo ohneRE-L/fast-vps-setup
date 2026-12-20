@@ -4,6 +4,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -130,9 +132,32 @@ func aptDistUpgrade() {
 	_ = run("apt-get", "-o", "DPkg::Lock::Timeout=60", "autoremove", "-y")
 }
 
-func isServiceActive(unit string) bool {
-	out, err := exec.Command("systemctl", "is-active", unit).Output()
-	return err == nil && strings.TrimSpace(string(out)) == "active"
+func isServiceActive(unit string) (bool, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("systemctl", "is-active", unit)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+	return parseServiceActiveState(stdout.String(), stderr.String(), exitCode, err)
+}
+
+func isServiceEnabled(unit string) (bool, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("systemctl", "is-enabled", unit)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+	return parseServiceEnabledState(stdout.String(), stderr.String(), exitCode, err)
 }
 
 func enableAndRestartService(unit string) error {
@@ -455,11 +480,14 @@ func main() {
 
 	xuiConfiguredOK := false
 	credentialsSaved := false
+	panelScheme := ""
+	panelHost := ""
+	panelWildcard := ""
 	if install3xUI {
 		beginStep(T.MenuOptions[3])
 		fmt.Println("\n" + T.Installing3x)
 		var err error
-		credentialsSaved, err = setupPanel(adminUser, adminPass, secretPath, publicPanel)
+		credentialsSaved, panelScheme, panelHost, panelWildcard, err = setupPanel(adminUser, adminPass, secretPath, publicPanel)
 		if err != nil {
 			failStep()
 			log.Printf("❌ 3x-ui setup failed: %v\n", err)
@@ -501,18 +529,17 @@ func main() {
 	fmt.Println(strings.Repeat("=", 50))
 	if xuiConfiguredOK {
 		ip := getIP()
-		if publicPanel {
-			fmt.Printf("%s: %s\n", T.URL, formatPanelURL(ip, secretPath))
-			fmt.Println(T.PanelSecurityNotice)
-		} else {
-			login := os.Getenv("SUDO_USER")
-			if login == "" {
-				login = "root"
-			}
-			if isValidPort(sshPort) {
-				fmt.Printf("ssh -N -L 127.0.0.1:8080:127.0.0.1:3 -p %s %s@%s\n", sshPort, login, ip)
-			}
-			fmt.Printf("%s: http://127.0.0.1:8080/%s/\n", T.URL, secretPath)
+		login := os.Getenv("SUDO_USER")
+		if login == "" {
+			login = "root"
+		}
+		tunnelCmd, panelURL, notice := formatPanelAccess(publicPanel, panelScheme, panelHost, panelWildcard, ip, sshPort, login, secretPath, T)
+		if tunnelCmd != "" {
+			fmt.Println(tunnelCmd)
+		}
+		fmt.Printf("%s: %s\n", T.URL, panelURL)
+		if notice != "" {
+			fmt.Println(notice)
 		}
 	}
 	if credentialsSaved {

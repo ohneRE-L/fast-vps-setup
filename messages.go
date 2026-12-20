@@ -1,51 +1,54 @@
 package main
 
 type Messages struct {
-	LangSelect            string
-	SSHPortPrompt         string
-	SSHPortEmpty          string
-	InvalidSSHPort        string
-	SSHPortConflict       string
-	SystemUpdate          string
-	InstallingTools       string
-	Ulimits               string
-	InstallingSwap        string
-	SSHChange             string
-	UFWSetup              string
-	Installing3x          string
-	InstallingTelemt      string
-	InstallingWarp        string
-	WarpNotInstalled      string
-	InstallingBBR         string
-	InstallingF2B         string
-	Finalizing            string
-	Success               string
-	CompletedWithWarnings string
-	CompletedWithErrors   string
-	ToolsLabel            string
-	PanelAccess           string
-	PanelUnverified       string
-	URL                   string
-	Login                 string
-	Password              string
-	SSHPort               string
-	UnknownSSHPort        string
-	XUICommand            string
-	InstallingDNS         string
-	EnterSSHKey           string
-	InstallingSSHKey      string
-	SSHKeyEmpty           string
-	InvalidSSHKey         string
-	SelectComponents      string
-	MenuHeader            string
-	MenuOptions           [12]string
-	MenuOption0           string
-	ExitMsg               string
-	DisablingSocket       string
-	RebootNotice          string
-	InvalidSelection      string
-	SSHPortApplyFailed    string
-	PanelSecurityNotice   string
+	LangSelect              string
+	SSHPortPrompt           string
+	SSHPortEmpty            string
+	InvalidSSHPort          string
+	SSHPortConflict         string
+	SystemUpdate            string
+	InstallingTools         string
+	Ulimits                 string
+	InstallingSwap          string
+	SSHChange               string
+	UFWSetup                string
+	Installing3x            string
+	InstallingTelemt        string
+	InstallingWarp          string
+	WarpNotInstalled        string
+	InstallingBBR           string
+	InstallingF2B           string
+	Finalizing              string
+	Success                 string
+	CompletedWithWarnings   string
+	CompletedWithErrors     string
+	ToolsLabel              string
+	PanelAccess             string
+	PanelUnverified         string
+	URL                     string
+	Login                   string
+	Password                string
+	SSHPort                 string
+	UnknownSSHPort          string
+	XUICommand              string
+	InstallingDNS           string
+	EnterSSHKey             string
+	InstallingSSHKey        string
+	SSHKeyEmpty             string
+	InvalidSSHKey           string
+	SelectComponents        string
+	MenuHeader              string
+	MenuOptions             [12]string
+	MenuOption0             string
+	ExitMsg                 string
+	DisablingSocket         string
+	RebootNotice            string
+	InvalidSelection        string
+	SSHPortApplyFailed      string
+	PanelSecurityNotice     string
+	PanelWildcardNotice     string
+	PanelTLSTunnelDNSNotice string
+	PanelTLSTunnelIPNotice  string
 }
 
 var ruMsgs = Messages{
@@ -100,13 +103,16 @@ var ruMsgs = Messages{
 		"11. Обновить пакеты и ядро",
 		"12. Настройка Swap (2 GB)",
 	},
-	MenuOption0:         "0. Выход",
-	ExitMsg:             "Выход из скрипта...",
-	DisablingSocket:     ">>> ⚙️ Отключение SSH Socket и запуск классического SSH Service...",
-	RebootNotice:        "⚠️ Рекомендуется перезагрузить сервер (команда 'reboot') для применения изменений ядра и BBR.",
-	InvalidSelection:    "Некорректный выбор. Введите номера из меню (например, 1-4,7), 'all' или 0 для выхода.",
-	SSHPortApplyFailed:  "Не удалось применить новый порт SSH",
-	PanelSecurityNotice: "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>).",
+	MenuOption0:             "0. Выход",
+	ExitMsg:                 "Выход из скрипта...",
+	DisablingSocket:         ">>> ⚙️ Отключение SSH Socket и запуск классического SSH Service...",
+	RebootNotice:            "⚠️ Рекомендуется перезагрузить сервер (команда 'reboot') для применения изменений ядра и BBR.",
+	InvalidSelection:        "Некорректный выбор. Введите номера из меню (например, 1-4,7), 'all' или 0 для выхода.",
+	SSHPortApplyFailed:      "Не удалось применить новый порт SSH",
+	PanelSecurityNotice:     "⚠️ Панель 3x-ui работает по HTTP на порту 3. Для защиты учётных данных настройте SSL/TLS в панели или используйте SSH-туннель (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>).",
+	PanelWildcardNotice:     "ℹ️ В панели установлен wildcard-сертификат (%s) без Listen Domain: замените %s в ссылке на ваш реальный поддомен из DNS.",
+	PanelTLSTunnelDNSNotice: "ℹ️ Панель ожидает обращение по имени %s: направьте его на 127.0.0.1 (например, '127.0.0.1 %s' в /etc/hosts или curl --resolve %s:127.0.0.1 %s).",
+	PanelTLSTunnelIPNotice:  "ℹ️ Панель и/или сертификат привязаны к IP %s, а не к 127.0.0.1. Подключайтесь через туннель с сохранением адреса (например, curl --connect-to %s:127.0.0.1:8080 %s) или укажите 127.0.0.1 / домен в настройках панели.",
 }
 
 var enMsgs = Messages{
@@ -161,13 +167,16 @@ var enMsgs = Messages{
 		"11. Update packages and kernel",
 		"12. Setup Swap (2 GB)",
 	},
-	MenuOption0:         "0. Exit",
-	ExitMsg:             "Exiting script...",
-	DisablingSocket:     ">>> ⚙️ Disabling SSH Socket and starting classic SSH Service...",
-	RebootNotice:        "⚠️ It is recommended to reboot the server ('reboot' command) to apply kernel and BBR changes.",
-	InvalidSelection:    "Invalid selection. Enter menu numbers (e.g., 1-4,7), 'all', or 0 to exit.",
-	SSHPortApplyFailed:  "Failed to apply new SSH port",
-	PanelSecurityNotice: "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>) to protect credentials.",
+	MenuOption0:             "0. Exit",
+	ExitMsg:                 "Exiting script...",
+	DisablingSocket:         ">>> ⚙️ Disabling SSH Socket and starting classic SSH Service...",
+	RebootNotice:            "⚠️ It is recommended to reboot the server ('reboot' command) to apply kernel and BBR changes.",
+	InvalidSelection:        "Invalid selection. Enter menu numbers (e.g., 1-4,7), 'all', or 0 to exit.",
+	SSHPortApplyFailed:      "Failed to apply new SSH port",
+	PanelSecurityNotice:     "⚠️ 3x-ui panel runs over plaintext HTTP on port 3. Configure SSL/TLS in the panel or use an SSH tunnel (ssh -L 127.0.0.1:8080:127.0.0.1:3 -p <PORT> <USER>@<IP>) to protect credentials.",
+	PanelWildcardNotice:     "ℹ️ The panel uses a wildcard certificate (%s) without Listen Domain: replace %s in the URL with your actual DNS subdomain.",
+	PanelTLSTunnelDNSNotice: "ℹ️ The panel expects hostname %s: map it to 127.0.0.1 locally (e.g., '127.0.0.1 %s' in /etc/hosts or curl --resolve %s:127.0.0.1 %s).",
+	PanelTLSTunnelIPNotice:  "ℹ️ The panel and/or TLS certificate is bound to IP %s, not 127.0.0.1. Connect through the tunnel while preserving the target address (e.g., curl --connect-to %s:127.0.0.1:8080 %s) or configure 127.0.0.1 / a domain name in the panel.",
 }
 
 var T = ruMsgs

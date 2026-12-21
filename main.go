@@ -160,6 +160,20 @@ func isServiceEnabled(unit string) (bool, error) {
 	return parseServiceEnabledState(stdout.String(), stderr.String(), exitCode, err)
 }
 
+func isServiceInstalled(unit string) (bool, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("systemctl", "show", "-p", "LoadState", "--value", unit)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+	return parseServiceLoadState(stdout.String(), stderr.String(), exitCode, err)
+}
+
 func enableAndRestartService(unit string) error {
 	if err := run("systemctl", "enable", unit); err != nil {
 		return err
@@ -354,6 +368,25 @@ func main() {
 		}
 	}
 
+	dnsMode := "3"
+	if setupDNSChoice {
+		for {
+			fmt.Print(T.DNSMode)
+			choice, err := readLine(reader)
+			if err != nil && err != io.EOF {
+				fmt.Println(T.ExitMsg)
+				return
+			}
+			choice = strings.TrimSpace(choice)
+			if choice == "" || choice == "1" || choice == "2" || choice == "3" {
+				if choice != "" {
+					dnsMode = choice
+				}
+				break
+			}
+		}
+	}
+
 	if setupSwapChoice {
 		beginStep(T.MenuOptions[11])
 		fmt.Println("\n" + T.InstallingSwap)
@@ -441,7 +474,7 @@ func main() {
 	if setupDNSChoice {
 		beginStep(T.MenuOptions[8])
 		fmt.Println("\n" + T.InstallingDNS)
-		setupDNS()
+		setupDNS(dnsMode)
 	}
 
 	if configureUFWChoice {

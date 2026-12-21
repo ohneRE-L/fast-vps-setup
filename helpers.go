@@ -899,6 +899,9 @@ func sanitizeLibpqConninfo(dsn string) (sanitized, password string, hasPassword 
 		}
 
 		v := val.String()
+		if strings.EqualFold(keyword, "sslpassword") {
+			return "", "", false, fmt.Errorf("unsupported sensitive parameter sslpassword in PostgreSQL DSN")
+		}
 		if strings.EqualFold(keyword, "password") {
 			if v != "" {
 				password = v
@@ -948,6 +951,9 @@ func sanitizePostgresDSN(rawDSN string) (sanitized, password string, hasPassword
 			}
 			var deleteKeys []string
 			for k, vals := range q {
+				if strings.EqualFold(k, "sslpassword") {
+					return "", "", false, fmt.Errorf("unsupported sensitive parameter sslpassword in PostgreSQL DSN")
+				}
 				if strings.EqualFold(k, "password") {
 					if !hasPassword {
 						for _, v := range vals {
@@ -1203,6 +1209,27 @@ func parseServiceEnabledState(stdout, stderr string, exitCode int, err error) (b
 		return false, fmt.Errorf("systemctl is-enabled failed: %w (%s)", err, msg)
 	}
 	return false, fmt.Errorf("systemctl is-enabled failed: %w", err)
+}
+
+func parseServiceLoadState(stdout, stderr string, exitCode int, err error) (bool, error) {
+	state := strings.TrimSpace(stdout)
+	if err == nil {
+		switch state {
+		case "not-found":
+			return false, nil
+		case "loaded", "masked", "stub", "merged", "bad-setting", "error":
+			return true, nil
+		}
+		return false, fmt.Errorf("unexpected systemctl LoadState %q", state)
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = state
+	}
+	if msg != "" {
+		return false, fmt.Errorf("systemctl show LoadState failed (exit %d): %w (%s)", exitCode, err, msg)
+	}
+	return false, fmt.Errorf("systemctl show LoadState failed (exit %d): %w", exitCode, err)
 }
 
 func isValidPort(p string) bool {
@@ -1740,4 +1767,21 @@ func ensureFail2BanSSHDConfig(existing, sshPort string) string {
 	}
 	lines = append(lines[:insertAfterIdx+1], append(add, lines[insertAfterIdx+1:]...)...)
 	return strings.Join(lines, "\n")
+}
+
+func buildDNSConfig(mode string) string {
+	const (
+		dnsV4         = "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
+		dnsV6         = "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"
+		fallbackDNSV4 = "1.0.0.1 8.8.4.4"
+		fallbackDNSV6 = "2606:4700:4700::1001 2001:4860:4860::8844"
+	)
+	dns, fallback := dnsV4+" "+dnsV6, fallbackDNSV4
+	switch mode {
+	case "1":
+		dns, fallback = dnsV4, fallbackDNSV4
+	case "2":
+		dns, fallback = dnsV6, fallbackDNSV6
+	}
+	return fmt.Sprintf("[Resolve]\nDNS=\nDNS=%s\nFallbackDNS=\nFallbackDNS=%s\nDNSStubListener=yes\n", dns, fallback)
 }

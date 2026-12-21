@@ -1393,61 +1393,300 @@ func backupResolvConf() bool {
 	return true
 }
 
-func setupDNS() {
+type resolvSnapshot struct {
+	path string
+	kind string // "none", "symlink", "regular"
+	link string
+	data []byte
+	perm os.FileMode
+}
+
+func snapshotResolvConf(resolvPath string) (resolvSnapshot, error) {
+	snap := resolvSnapshot{path: resolvPath, kind: "none"}
+	fi, err := os.Lstat(resolvPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return snap, nil
+		}
+		return snap, err
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		linkDest, readErr := os.Readlink(resolvPath)
+		if readErr != nil {
+			return snap, readErr
+		}
+		snap.kind = "symlink"
+		snap.link = linkDest
+	case fi.Mode().IsRegular():
+		data, readErr := os.ReadFile(resolvPath)
+		if readErr != nil {
+			return snap, readErr
+		}
+		snap.kind = "regular"
+		snap.data = data
+		snap.perm = fi.Mode().Perm()
+	default:
+		return snap, fmt.Errorf("refusing to modify non-regular %s (%s)", resolvPath, fi.Mode())
+	}
+	return snap, nil
+}
+
+func (s resolvSnapshot) equal(other resolvSnapshot) bool {
+	return s.kind == other.kind && s.link == other.link && s.perm == other.perm && bytes.Equal(s.data, other.data)
+}
+
+func (s resolvSnapshot) restore() error {
+	tmpPath := s.path + ".fast-vps-tmp"
+	_ = os.Remove(tmpPath)
+	switch s.kind {
+	case "symlink":
+		if err := os.Symlink(s.link, tmpPath); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpPath, s.path); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	case "regular":
+		if err := os.WriteFile(tmpPath, s.data, s.perm); err != nil {
+			return err
+		}
+		if err := os.Chmod(tmpPath, s.perm); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if err := os.Rename(tmpPath, s.path); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	case "none":
+		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func isUnsupportedResolvectlCacheFlag(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "unrecognized option") ||
+		strings.Contains(lower, "invalid option") ||
+		strings.Contains(lower, "unknown option") ||
+		strings.Contains(lower, "--cache")
+}
+
+func runResolvectlQuery(resolvectl string, args []string) (error, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, resolvectl, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil, ""
+	}
+	diag := stderr.String()
+	if strings.TrimSpace(diag) == "" {
+		diag = stdout.String()
+	}
+	return fmt.Errorf("%s", formatCmdFailure(err, ctx, diag)), diag
+}
+
+func verifyDNSResolution() error {
+	hosts := []string{"cloudflare.com", "dns.google"}
+	var lastErr error
+	if resolvectl, err := exec.LookPath("resolvectl"); err == nil {
+		useNoCache := true
+		for _, host := range hosts {
+			args := []string{"query"}
+			if useNoCache {
+				args = append(args, "--cache=no")
+			}
+			args = append(args, host)
+			err, diag := runResolvectlQuery(resolvectl, args)
+			if err == nil {
+				return nil
+			}
+			if useNoCache && isUnsupportedResolvectlCacheFlag(diag) {
+				useNoCache = false
+				err, _ = runResolvectlQuery(resolvectl, []string{"query", host})
+				if err == nil {
+					return nil
+				}
+			}
+			lastErr = fmt.Errorf("resolvectl query %s failed: %w", host, err)
+		}
+		return lastErr
+	}
+	for _, host := range hosts {
+		ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
+		_, lookupErr := net.DefaultResolver.LookupHost(ctx, host)
+		cancel()
+		if lookupErr == nil {
+			return nil
+		}
+		lastErr = fmt.Errorf("DNS lookup %s failed: %w", host, lookupErr)
+	}
+	return lastErr
+}
+
+func restoreResolvIfChanged(snap resolvSnapshot) error {
+	cur, err := snapshotResolvConf(snap.path)
+	if err == nil && snap.equal(cur) {
+		return nil
+	}
+	return snap.restore()
+}
+
+func rollbackSystemdResolved(wasActive, wasEnabled, enabledChanged, startAttempted bool) error {
+	var errs []error
+	if !wasEnabled {
+		nowEnabled, stateErr := isServiceEnabled("systemd-resolved")
+		if stateErr != nil {
+			errs = append(errs, stateErr)
+		}
+		if enabledChanged || stateErr != nil || nowEnabled {
+			errs = append(errs, run("systemctl", "disable", "systemd-resolved"))
+		}
+	}
+	if wasActive {
+		if startAttempted {
+			errs = append(errs, run("systemctl", "restart", "systemd-resolved"))
+		}
+	} else {
+		nowActive, stateErr := isServiceActive("systemd-resolved")
+		if stateErr != nil {
+			errs = append(errs, stateErr)
+		}
+		if startAttempted || stateErr != nil || nowActive {
+			errs = append(errs, run("systemctl", "stop", "systemd-resolved"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func configureDNSWithState(dnsConfPath, resolvPath, mode string, snap resolvSnapshot, wasActive, wasEnabled, installed bool, resolveTarget func() (string, error)) error {
+	resolvChanged := false
+	enabledChanged := false
+	startAttempted := installed
+	var rb fileRollback
+	rollback := func() error {
+		var errs []error
+		if resolvChanged || installed {
+			if err := restoreResolvIfChanged(snap); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := rb.Rollback(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := rollbackSystemdResolved(wasActive, wasEnabled, enabledChanged, startAttempted); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dnsConfPath), 0755); err != nil {
+		return errors.Join(fmt.Errorf("create %s: %w", filepath.Dir(dnsConfPath), err), rollback())
+	}
+	if err := rb.WriteFile(dnsConfPath, []byte(buildDNSConfig(mode)), 0644); err != nil {
+		return errors.Join(fmt.Errorf("write %s: %w", dnsConfPath, err), rollback())
+	}
+	if !wasEnabled {
+		if err := run("systemctl", "enable", "systemd-resolved"); err != nil {
+			return errors.Join(err, rollback())
+		}
+		enabledChanged = true
+	}
+	startAttempted = true
+	if err := run("systemctl", "restart", "systemd-resolved"); err != nil {
+		return errors.Join(err, rollback())
+	}
+
+	targetResolv, err := resolveTarget()
+	if err != nil {
+		return errors.Join(err, rollback())
+	}
+	cur, curErr := snapshotResolvConf(resolvPath)
+	if curErr != nil {
+		return errors.Join(curErr, rollback())
+	}
+	if cur.kind != "symlink" || cur.link != targetResolv {
+		if cur.kind == "regular" {
+			_ = exec.Command("chattr", "-i", resolvPath).Run()
+		}
+		tmpLink := resolvPath + ".fast-vps-tmp"
+		_ = os.Remove(tmpLink)
+		if err := os.Symlink(targetResolv, tmpLink); err != nil {
+			return errors.Join(fmt.Errorf("create temp symlink for %s: %w", resolvPath, err), rollback())
+		}
+		if err := os.Rename(tmpLink, resolvPath); err != nil {
+			_ = os.Remove(tmpLink)
+			return errors.Join(fmt.Errorf("update %s symlink: %w", resolvPath, err), rollback())
+		}
+		resolvChanged = true
+	}
+	if err := verifyDNSResolution(); err != nil {
+		return errors.Join(err, rollback())
+	}
+	return nil
+}
+
+func installAndConfigureDNS(dnsConfPath, resolvPath, mode string, unitInstalled bool, install func() error, resolveTarget func() (string, error)) error {
+	snap, err := snapshotResolvConf(resolvPath)
+	if err != nil {
+		return err
+	}
+	if unitInstalled {
+		wasActive, err := isServiceActive("systemd-resolved")
+		if err != nil {
+			return err
+		}
+		wasEnabled, err := isServiceEnabled("systemd-resolved")
+		if err != nil {
+			return err
+		}
+		return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, wasActive, wasEnabled, false, resolveTarget)
+	}
+	if err := install(); err != nil {
+		errs := []error{fmt.Errorf("install systemd-resolved: %w", err), restoreResolvIfChanged(snap)}
+		if nowInstalled, stateErr := isServiceInstalled("systemd-resolved.service"); stateErr != nil {
+			errs = append(errs, stateErr)
+		} else if nowInstalled {
+			errs = append(errs, rollbackSystemdResolved(false, false, false, false))
+		}
+		return errors.Join(errs...)
+	}
+	return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, false, false, true, resolveTarget)
+}
+
+func setupDNS(mode string) {
 	if !backupResolvConf() {
 		return
 	}
-	if err := exec.Command("systemctl", "cat", "systemd-resolved.service").Run(); err != nil {
-		if err := aptInstall("systemd-resolved"); err != nil {
-			failStep()
-			log.Printf("⚠️ Failed to install systemd-resolved: %v\n", err)
-			return
+	unitInstalled, err := isServiceInstalled("systemd-resolved.service")
+	if err != nil {
+		failStep()
+		log.Printf("⚠️ Failed to check systemd-resolved.service state: %v\n", err)
+		return
+	}
+	install := func() error {
+		return aptInstall("systemd-resolved")
+	}
+	resolveTarget := func() (string, error) {
+		targetResolv := "/run/systemd/resolve/stub-resolv.conf"
+		if !waitForFile(targetResolv, 3*time.Second) {
+			if fileExists("/run/systemd/resolve/resolv.conf") {
+				return "/run/systemd/resolve/resolv.conf", nil
+			}
+			return "", fmt.Errorf("systemd-resolved stub-resolv.conf not found, leaving /etc/resolv.conf unchanged")
 		}
+		return targetResolv, nil
 	}
-	config := "[Resolve]\nDNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844\nFallbackDNS=1.0.0.1 8.8.4.4\nDNSStubListener=yes\n"
-	if err := os.MkdirAll("/etc/systemd/resolved.conf.d", 0755); err != nil {
+	if err := installAndConfigureDNS("/etc/systemd/resolved.conf.d/dns.conf", "/etc/resolv.conf", mode, unitInstalled, install, resolveTarget); err != nil {
 		failStep()
-		log.Printf("⚠️ Failed to create /etc/systemd/resolved.conf.d: %v\n", err)
-		return
-	}
-	if err := os.WriteFile("/etc/systemd/resolved.conf.d/dns.conf", []byte(config), 0644); err != nil {
-		failStep()
-		log.Printf("⚠️ Failed to write /etc/systemd/resolved.conf.d/dns.conf: %v\n", err)
-		return
-	}
-	if err := enableAndRestartService("systemd-resolved"); err != nil {
-		failStep()
-		log.Printf("⚠️ Failed to enable/restart systemd-resolved: %v\n", err)
-		return
-	}
-
-	targetResolv := "/run/systemd/resolve/stub-resolv.conf"
-	if !waitForFile(targetResolv, 3*time.Second) {
-		if fileExists("/run/systemd/resolve/resolv.conf") {
-			targetResolv = "/run/systemd/resolve/resolv.conf"
-		} else {
-			log.Println("⚠️ systemd-resolved stub-resolv.conf not found, leaving /etc/resolv.conf unchanged")
-			failStep()
-			return
-		}
-	}
-	if linkDest, err := os.Readlink("/etc/resolv.conf"); err == nil && linkDest == targetResolv {
-		return
-	}
-	if fi, err := os.Lstat("/etc/resolv.conf"); err == nil && fi.Mode().IsRegular() {
-		_ = exec.Command("chattr", "-i", "/etc/resolv.conf").Run()
-	}
-
-	tmpLink := "/etc/resolv.conf.fast-vps-tmp"
-	_ = os.Remove(tmpLink)
-	if err := os.Symlink(targetResolv, tmpLink); err != nil {
-		failStep()
-		log.Printf("⚠️ Failed to create temp symlink for /etc/resolv.conf: %v\n", err)
-		return
-	}
-	if err := os.Rename(tmpLink, "/etc/resolv.conf"); err != nil {
-		_ = os.Remove(tmpLink)
-		failStep()
-		log.Printf("⚠️ Failed to update /etc/resolv.conf symlink: %v\n", err)
+		log.Printf("⚠️ Failed to configure DNS: %v\n", err)
 	}
 }

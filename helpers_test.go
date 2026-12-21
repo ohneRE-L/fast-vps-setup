@@ -1846,6 +1846,35 @@ func TestParseServiceEnabledState(t *testing.T) {
 	}
 }
 
+func TestParseServiceLoadState(t *testing.T) {
+	exitErr := errors.New("exit status")
+	tests := []struct {
+		name          string
+		stdout        string
+		stderr        string
+		exitCode      int
+		err           error
+		wantInstalled bool
+		wantErr       bool
+	}{
+		{"loaded", "loaded\n", "", 0, nil, true, false},
+		{"masked", "masked\n", "", 0, nil, true, false},
+		{"not-found", "not-found\n", "", 0, nil, false, false},
+		{"bus error exit 1", "", "Failed to connect to bus\n", 1, exitErr, false, true},
+		{"empty exit 0", "", "", 0, nil, false, true},
+		{"unknown state exit 0", "mystery\n", "", 0, nil, false, true},
+		{"missing binary", "", "", 0, exec.ErrNotFound, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installed, err := parseServiceLoadState(tt.stdout, tt.stderr, tt.exitCode, tt.err)
+			if installed != tt.wantInstalled || (err != nil) != tt.wantErr {
+				t.Fatalf("got (%v, %v), want (%v, err=%v)", installed, err, tt.wantInstalled, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestParseSQLiteDumpSettingAndEnvFile(t *testing.T) {
 	dump := strings.Join([]string{
 		`PRAGMA foreign_keys=OFF;`,
@@ -1961,4 +1990,45 @@ func TestSanitizePostgresDSNAndPgpass(t *testing.T) {
 			t.Fatal("expected error for newline in password")
 		}
 	})
+
+	t.Run("rejects sslpassword without leaking secret", func(t *testing.T) {
+		for _, bad := range []string{
+			"postgres://xui@127.0.0.1:5432/xui?sslmode=require&sslpassword=TLSKeySecret99",
+			"postgresql://xui@127.0.0.1:5432/xui?SSLPassword=TLSKeySecret99",
+			"host=127.0.0.1 user=xui dbname=xui sslpassword=TLSKeySecret99",
+			"host=127.0.0.1 user=xui sslpassword='TLSKeySecret99'",
+		} {
+			_, _, _, err := sanitizePostgresDSN(bad)
+			if err == nil {
+				t.Fatalf("expected sslpassword rejection for %q", bad)
+			}
+			if !strings.Contains(err.Error(), "sslpassword") || strings.Contains(err.Error(), "TLSKeySecret99") {
+				t.Fatalf("unexpected error for %q: %v", bad, err)
+			}
+		}
+	})
+}
+
+func TestBuildDNSConfig(t *testing.T) {
+	v4 := "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
+	v6 := "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"
+	tests := []struct {
+		name         string
+		mode         string
+		wantDNS      string
+		wantFallback string
+	}{
+		{"ipv4 only", "1", v4, "1.0.0.1 8.8.4.4"},
+		{"ipv6 only", "2", v6, "2606:4700:4700::1001 2001:4860:4860::8844"},
+		{"both", "3", v4 + " " + v6, "1.0.0.1 8.8.4.4"},
+		{"default empty", "", v4 + " " + v6, "1.0.0.1 8.8.4.4"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := "[Resolve]\nDNS=\nDNS=" + tt.wantDNS + "\nFallbackDNS=\nFallbackDNS=" + tt.wantFallback + "\nDNSStubListener=yes\n"
+			if got := buildDNSConfig(tt.mode); got != want {
+				t.Fatalf("buildDNSConfig(%q) =\n%s\nwant:\n%s", tt.mode, got, want)
+			}
+		})
+	}
 }

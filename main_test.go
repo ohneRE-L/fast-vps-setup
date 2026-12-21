@@ -802,3 +802,429 @@ func TestUFWAllowsSSHBeforeDeny(t *testing.T) {
 		t.Fatalf("unexpected firewall commands: %s", trace)
 	}
 }
+
+func TestConfigureDNSRollbackAndVerification(t *testing.T) {
+	v4Config := buildDNSConfig("1")
+	v6Config := buildDNSConfig("2")
+
+	for _, tc := range []struct {
+		name        string
+		wasActive   bool
+		wasEnabled  bool
+		failStage   string
+		wantErr     bool
+		wantConfig  string
+		wantEnabled string
+		wantTrace   string
+		wantResolv  string
+	}{
+		{
+			name:        "success switches v4 to v6",
+			wasActive:   true,
+			wasEnabled:  true,
+			wantConfig:  v6Config,
+			wantEnabled: "enabled",
+			wantTrace:   "is-active\nis-enabled\nrestart\nquery\n",
+			wantResolv:  "stub",
+		},
+		{
+			name:        "restart failure restores v4 config and restarts service",
+			wasActive:   true,
+			wasEnabled:  true,
+			failStage:   "restart-v6",
+			wantErr:     true,
+			wantConfig:  v4Config,
+			wantEnabled: "enabled",
+			wantTrace:   "is-active\nis-enabled\nrestart\nrestart\n",
+			wantResolv:  "orig",
+		},
+		{
+			name:        "lookup failure restores v4 config resolv symlink and restarts service",
+			wasActive:   true,
+			wasEnabled:  true,
+			failStage:   "query",
+			wantErr:     true,
+			wantConfig:  v4Config,
+			wantEnabled: "enabled",
+			wantTrace:   "is-active\nis-enabled\nrestart\nquery\nquery\nrestart\n",
+			wantResolv:  "orig",
+		},
+		{
+			name:        "partial enable failure disables service and restores config",
+			wasActive:   false,
+			wasEnabled:  false,
+			failStage:   "enable-partial",
+			wantErr:     true,
+			wantConfig:  v4Config,
+			wantEnabled: "disabled",
+			wantTrace:   "is-active\nis-enabled\nenable\nis-enabled\ndisable\nis-active\n",
+			wantResolv:  "orig",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("FAIL_STAGE", tc.failStage)
+			dnsConf := filepath.Join(dir, "dns.conf")
+			t.Setenv("DNS_CONF", dnsConf)
+			trace := filepath.Join(dir, "trace")
+			t.Setenv("TRACE", trace)
+			enabledFile := filepath.Join(dir, "enabled")
+			t.Setenv("ENABLED_FILE", enabledFile)
+			activeState := "inactive"
+			if tc.wasActive {
+				activeState = "active"
+			}
+			t.Setenv("ACTIVE_STATE", activeState)
+			enabledState := "disabled"
+			if tc.wasEnabled {
+				enabledState = "enabled"
+			}
+			if err := os.WriteFile(enabledFile, []byte(enabledState+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dnsConf, []byte(v4Config), 0644); err != nil {
+				t.Fatal(err)
+			}
+			origResolv := filepath.Join(dir, "orig-resolv.conf")
+			stubResolv := filepath.Join(dir, "stub-resolv.conf")
+			resolvLink := filepath.Join(dir, "resolv.conf")
+			if err := os.WriteFile(origResolv, []byte("nameserver 1.1.1.1\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stubResolv, []byte("nameserver 127.0.0.53\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(origResolv, resolvLink); err != nil {
+				t.Fatal(err)
+			}
+
+			for name, script := range map[string]string{
+				"systemctl": `echo "$1" >> "$TRACE"
+case "$1" in
+  is-active)
+    echo "$ACTIVE_STATE"
+    [ "$ACTIVE_STATE" = active ] || exit 3 ;;
+  is-enabled)
+    IFS= read -r state < "$ENABLED_FILE"
+    echo "$state"
+    [ "$state" = enabled ] ;;
+  enable)
+    echo enabled > "$ENABLED_FILE"
+    if [ "$FAIL_STAGE" = enable-partial ]; then exit 1; fi ;;
+  disable)
+    echo disabled > "$ENABLED_FILE" ;;
+  restart)
+    if [ "$FAIL_STAGE" = restart-v6 ]; then
+      while IFS= read -r line; do
+        case "$line" in *2606:4700*) exit 1 ;; esac
+      done < "$DNS_CONF"
+    fi ;;
+esac
+`,
+				"resolvectl": `echo "$1" >> "$TRACE"
+if [ "$FAIL_STAGE" = query ]; then echo "resolve failed" >&2; exit 1; fi
+exit 0
+`,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := installAndConfigureDNS(dnsConf, resolvLink, "2", true, nil, func() (string, error) { return stubResolv, nil })
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if got, err := os.ReadFile(dnsConf); err != nil || string(got) != tc.wantConfig {
+				t.Fatalf("dns.conf = %q, want %q, err=%v", got, tc.wantConfig, err)
+			}
+			if got, err := os.ReadFile(enabledFile); err != nil || strings.TrimSpace(string(got)) != tc.wantEnabled {
+				t.Fatalf("enabled = %q, want %q, err=%v", got, tc.wantEnabled, err)
+			}
+			if got, err := os.ReadFile(trace); err != nil || string(got) != tc.wantTrace {
+				t.Fatalf("trace = %q, want %q, err=%v", got, tc.wantTrace, err)
+			}
+			wantTarget := origResolv
+			if tc.wantResolv == "stub" {
+				wantTarget = stubResolv
+			}
+			if dest, err := os.Readlink(resolvLink); err != nil || dest != wantTarget {
+				t.Fatalf("resolv symlink = %q, want %q, err=%v", dest, wantTarget, err)
+			}
+		})
+	}
+}
+
+func TestDNSFirstInstallPermissionsStopErrorAndOldResolvectl(t *testing.T) {
+	t.Run("first install failure restores pre-install resolv.conf and mode under umask 0077", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		dnsConf := filepath.Join(dir, "dns.conf")
+		resolvPath := filepath.Join(dir, "resolv.conf")
+		stubPath := filepath.Join(dir, "stub-resolv.conf")
+		trace := filepath.Join(dir, "trace")
+		t.Setenv("TRACE", trace)
+
+		origContent := "nameserver 192.0.2.1\n"
+		if err := os.WriteFile(resolvPath, []byte(origContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(resolvPath, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stubPath, []byte("nameserver 127.0.0.53\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		for name, script := range map[string]string{
+			"systemctl": `echo "$1" >> "$TRACE"
+case "$1" in
+  is-active) echo active ;;
+  is-enabled) echo enabled ;;
+esac
+exit 0
+`,
+			"resolvectl": "echo 'resolve failed' >&2; exit 1\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		oldUmask := syscall.Umask(0077)
+		defer syscall.Umask(oldUmask)
+
+		err := installAndConfigureDNS(dnsConf, resolvPath, "1", false, func() error {
+			// Simulate Debian's systemd-resolved postinst overwriting /etc/resolv.conf.
+			return os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0644)
+		}, func() (string, error) { return stubPath, nil })
+		if err == nil {
+			t.Fatal("expected error from failing DNS lookup")
+		}
+		got, readErr := os.ReadFile(resolvPath)
+		if readErr != nil || string(got) != origContent {
+			t.Fatalf("resolv.conf = %q, want %q, err=%v", got, origContent, readErr)
+		}
+		fi, statErr := os.Lstat(resolvPath)
+		if statErr != nil || fi.Mode().Perm() != 0644 {
+			t.Fatalf("resolv.conf perm = %#o, want 0644, err=%v", fi.Mode().Perm(), statErr)
+		}
+		if _, statErr := os.Stat(dnsConf); !os.IsNotExist(statErr) {
+			t.Fatalf("expected dns.conf to be removed on rollback, stat err = %v", statErr)
+		}
+		calls, _ := os.ReadFile(trace)
+		if !strings.Contains(string(calls), "disable\n") || !strings.Contains(string(calls), "stop\n") {
+			t.Fatalf("expected disable and stop on first-install rollback, got %q", calls)
+		}
+	})
+
+	t.Run("first install apt failure disables and stops newly started service", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		resolvPath := filepath.Join(dir, "resolv.conf")
+		trace := filepath.Join(dir, "trace")
+		loadFile := filepath.Join(dir, "load_state")
+		enabledFile := filepath.Join(dir, "enabled_state")
+		activeFile := filepath.Join(dir, "active_state")
+		t.Setenv("TRACE", trace)
+		t.Setenv("LOAD_FILE", loadFile)
+		t.Setenv("ENABLED_FILE", enabledFile)
+		t.Setenv("ACTIVE_FILE", activeFile)
+		if err := os.WriteFile(resolvPath, []byte("nameserver 192.0.2.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(resolvPath, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(loadFile, []byte("not-found\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(enabledFile, []byte("disabled\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(activeFile, []byte("inactive\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		script := `echo "$1" >> "$TRACE"
+case "$1" in
+  show)
+    IFS= read -r state < "$LOAD_FILE"
+    echo "$state" ;;
+  is-enabled)
+    IFS= read -r state < "$ENABLED_FILE"
+    echo "$state"
+    [ "$state" = enabled ] ;;
+  is-active)
+    IFS= read -r state < "$ACTIVE_FILE"
+    echo "$state"
+    [ "$state" = active ] || exit 3 ;;
+  disable)
+    echo disabled > "$ENABLED_FILE" ;;
+  stop)
+    echo inactive > "$ACTIVE_FILE" ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		oldUmask := syscall.Umask(0077)
+		defer syscall.Umask(oldUmask)
+		err := installAndConfigureDNS(filepath.Join(dir, "dns.conf"), resolvPath, "1", false, func() error {
+			_ = os.WriteFile(loadFile, []byte("loaded\n"), 0600)
+			_ = os.WriteFile(enabledFile, []byte("enabled\n"), 0600)
+			_ = os.WriteFile(activeFile, []byte("active\n"), 0600)
+			_ = os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0644)
+			return errors.New("dpkg configure failed")
+		}, func() (string, error) { return filepath.Join(dir, "stub"), nil })
+		if err == nil || !strings.Contains(err.Error(), "dpkg configure failed") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got, _ := os.ReadFile(resolvPath)
+		fi, _ := os.Lstat(resolvPath)
+		if string(got) != "nameserver 192.0.2.1\n" || fi.Mode().Perm() != 0644 {
+			t.Fatalf("resolv.conf = %q (mode %#o), want original 0644", got, fi.Mode().Perm())
+		}
+		en, _ := os.ReadFile(enabledFile)
+		act, _ := os.ReadFile(activeFile)
+		if strings.TrimSpace(string(en)) != "disabled" || strings.TrimSpace(string(act)) != "inactive" {
+			t.Fatalf("service state after partial install rollback: enabled=%q active=%q, want disabled/inactive", en, act)
+		}
+	})
+
+	t.Run("first install apt failure before unpacking skips disable and stop", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		resolvPath := filepath.Join(dir, "resolv.conf")
+		trace := filepath.Join(dir, "trace")
+		t.Setenv("TRACE", trace)
+		if err := os.WriteFile(resolvPath, []byte("nameserver 192.0.2.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho \"$1\" >> \"$TRACE\"\nif [ \"$1\" = show ]; then echo not-found; fi\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		err := installAndConfigureDNS(filepath.Join(dir, "dns.conf"), resolvPath, "1", false, func() error {
+			return errors.New("apt download failed")
+		}, func() (string, error) { return filepath.Join(dir, "stub"), nil })
+		if err == nil || !strings.Contains(err.Error(), "apt download failed") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls, _ := os.ReadFile(trace)
+		if strings.Contains(string(calls), "disable") || strings.Contains(string(calls), "stop") {
+			t.Fatalf("unexpected disable/stop for uninstalled unit: %q", calls)
+		}
+	})
+
+	t.Run("rollback preserves is-active error and attempts stop for inactive unit", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		dnsConf := filepath.Join(dir, "dns.conf")
+		resolvPath := filepath.Join(dir, "resolv.conf")
+		stubPath := filepath.Join(dir, "stub-resolv.conf")
+		trace := filepath.Join(dir, "trace")
+		countFile := filepath.Join(dir, "active_count")
+		t.Setenv("TRACE", trace)
+		t.Setenv("COUNT_FILE", countFile)
+		if err := os.WriteFile(resolvPath, []byte("nameserver 192.0.2.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stubPath, []byte("nameserver 127.0.0.53\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		script := `echo "$1" >> "$TRACE"
+case "$1" in
+  is-active)
+    if [ ! -e "$COUNT_FILE" ]; then
+      echo 1 > "$COUNT_FILE"
+      echo inactive
+      exit 3
+    fi
+    echo "Failed to connect to bus" >&2
+    exit 1 ;;
+  is-enabled)
+    echo disabled
+    exit 1 ;;
+  restart)
+    exit 1 ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		err := installAndConfigureDNS(dnsConf, resolvPath, "1", true, nil, func() (string, error) { return stubPath, nil })
+		if err == nil || !strings.Contains(err.Error(), "Failed to connect to bus") {
+			t.Fatalf("expected rollback is-active bus error to be preserved, got %v", err)
+		}
+		calls, _ := os.ReadFile(trace)
+		if !strings.Contains(string(calls), "stop\n") {
+			t.Fatalf("expected stop attempt even when rollback is-active failed, got %q", calls)
+		}
+	})
+
+	t.Run("old resolvectl without --cache=no falls back cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		trace := filepath.Join(dir, "trace")
+		t.Setenv("TRACE", trace)
+		script := `echo "$*" >> "$TRACE"
+for arg in "$@"; do
+  if [ "$arg" = "--cache=no" ]; then
+    echo "resolvectl: unrecognized option '--cache=no'" >&2
+    exit 1
+  fi
+done
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "resolvectl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyDNSResolution(); err != nil {
+			t.Fatalf("expected fallback resolvectl query to succeed, got %v", err)
+		}
+		calls, _ := os.ReadFile(trace)
+		want := "query --cache=no cloudflare.com\nquery cloudflare.com\n"
+		if string(calls) != want {
+			t.Fatalf("resolvectl calls = %q, want %q", calls, want)
+		}
+	})
+
+	t.Run("config write rejection does not restart active service", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		trace := filepath.Join(dir, "trace")
+		t.Setenv("TRACE", trace)
+		targetConf := filepath.Join(dir, "real-dns.conf")
+		dnsConf := filepath.Join(dir, "dns.conf")
+		resolvPath := filepath.Join(dir, "resolv.conf")
+		if err := os.WriteFile(targetConf, []byte("[Resolve]\nDNS=1.1.1.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetConf, dnsConf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		script := `echo "$1" >> "$TRACE"
+case "$1" in
+  is-active) echo active ;;
+  is-enabled) echo enabled ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		err := installAndConfigureDNS(dnsConf, resolvPath, "1", true, nil, func() (string, error) {
+			return filepath.Join(dir, "stub-resolv.conf"), nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("expected non-regular path rejection, got %v", err)
+		}
+		calls, readErr := os.ReadFile(trace)
+		if readErr != nil || string(calls) != "is-active\nis-enabled\n" {
+			t.Fatalf("systemctl calls = %q, want only is-active and is-enabled, err=%v", calls, readErr)
+		}
+	})
+}

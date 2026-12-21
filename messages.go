@@ -32,6 +32,7 @@ type Messages struct {
 	UnknownSSHPort          string
 	XUICommand              string
 	InstallingDNS           string
+	DNSMode                 string
 	EnterSSHKey             string
 	InstallingSSHKey        string
 	SSHKeyEmpty             string
@@ -83,6 +84,7 @@ var ruMsgs = Messages{
 	UnknownSSHPort:        "не определён",
 	XUICommand:            "Команда 'x-ui' доступна в консоли.",
 	InstallingDNS:         ">>> 🌐 Настройка DNS (Cloudflare + Google)...",
+	DNSMode:               "Настраиваемые глобальные DNS (1 — только IPv4, 2 — только IPv6, 3 — IPv4 и IPv6) [3]: ",
 	EnterSSHKey:           "👉 Если у вас нет ключа, откройте новый терминал на вашем ПК и введите 'ssh-keygen -t ed25519'.\n👉 Затем скопируйте содержимое файла (обычно ~/.ssh/id_ed25519.pub).\n👉 Введите ваш публичный SSH-ключ:\n",
 	InstallingSSHKey:      ">>> 🔑 Настройка SSH-ключа...",
 	SSHKeyEmpty:           "SSH-ключ не может быть пустым",
@@ -147,6 +149,7 @@ var enMsgs = Messages{
 	UnknownSSHPort:        "unknown",
 	XUICommand:            "The 'x-ui' command is available in the console.",
 	InstallingDNS:         ">>> 🌐 Configuring DNS (Cloudflare + Google)...",
+	DNSMode:               "Configured global DNS (1 — IPv4 only, 2 — IPv6 only, 3 — IPv4 and IPv6) [3]: ",
 	EnterSSHKey:           "👉 If you don't have a key, open a new terminal on your PC and run 'ssh-keygen -t ed25519'.\n👉 Then copy the contents of the file (usually ~/.ssh/id_ed25519.pub).\n👉 Enter your public SSH key:\n",
 	InstallingSSHKey:      ">>> 🔑 Configuring SSH key...",
 	SSHKeyEmpty:           "SSH key cannot be empty",

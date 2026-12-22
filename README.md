@@ -1,123 +1,120 @@
-# Fast VPS Setup [EN]
+# Fast VPS Setup
 
-An automated **Go** tool for fast, safe, and hardened configuration of a fresh **Debian / Ubuntu** VPS (`amd64` / `arm64`) in a single command.
+**English** | [Русский](README.ru.md)
 
-**Multi-language CLI:** Supports both **Russian (`1`)** and **English (`2`)**, selectable at startup.
+Harden and tune a fresh Debian / Ubuntu VPS with one command.
 
-## 🛠 Features & Components
-
-At startup, an interactive **12-component menu** lets you pick only what you need using comma/space/semicolon lists, ranges (e.g., `1-4,7,12`), `'all'` for everything, or `0` to exit:
-
-1. **Change SSH Port (optional):** Moves SSH to a custom port (`1–65535`) while blocking reserved service/proxy ports (`3`, `443`, `8443`, `9000`, `10443`, `40000`). Supports classic `sshd`/`ssh.service` and Ubuntu 22.04/24.04 `ssh.socket`, pre-allows the new port if UFW is already active, validates with `sshd -t` / `sshd -T` with automatic rollback on failure, and syncs any existing Fail2Ban `[sshd]` jail to the new port.
-2. **SSH key setup:** Checks the key with `ssh-keygen`, installs it for `root` and the invoking `SUDO_USER`, then checks `sshd -T -C` for the client address and target port. Password and keyboard-interactive login are disabled only after these checks. If `SSH_CONNECTION` is missing or invalid, the key is installed and the current login methods are preserved.
-3. **Firewall (UFW, optional):** Sets `default deny incoming` / `allow outgoing`, prepends your SSH rule first to prevent lockout, removes stale SSH port rules on port change, and applies labeled rules:
-   * **SSH** (`<port>/tcp`, `#SSH`) — current or newly configured SSH port.
-   * **443** (`443/tcp` & `443/udp`, `#VPN`) — opened when **3x-ui** or **telemt** is selected or already installed.
-   * **3/tcp** (`#PANEL`) — opened after successful 3x-ui setup when public access is explicitly selected.
-   * **10443/tcp** (`#SUBSCRIPTION`) — 3x-ui subscriptions (opened when **3x-ui** is selected or installed).
-   * **8443/tcp** (`#telemt`) — opened when **telemt** is selected or installed.
-   * **9000** (`deny`, `#nginx`) & **40000** (`deny`, `#warp`) — explicitly blocked from external access.
-4. **3x-ui Panel (optional):** Installs **3x-ui** on port `3` with a cryptographically random **login**, **password**, and **secret Web Base Path**, sets up the `x-ui` console command, and enables `systemd-timesyncd` for accurate TLS / VLESS / Reality clock sync.
-5. **telemt (optional):** Installs **telemt** on port `8443` and enables `systemd-timesyncd`.
-6. **WARP Watchdog (optional):** Monitors a pre-installed Cloudflare WARP daemon (`warp-svc` / `warp-cli`) on local port `40000` via `/usr/local/bin/warp-watchdog.sh`, a per-minute `cron` job protected by `flock`, and weekly `logrotate` for `/var/log/warp-watchdog.log`.
-7. **BBR + TCP BDP/TFO Acceleration (optional):** Enables `tcp_bbr` + `fq`, dynamically scales TCP socket buffers (`8 MB–64 MB`) based on system RAM, enables TCP Fast Open (`tcp_fastopen=3`), MTU probing, socket reuse, and tunnel keepalives (`/etc/sysctl.d/99-bbr.conf`).
-8. **Fail2Ban (optional):** Installs `fail2ban` + `python3-systemd` and enables the `[sshd]` systemd jail on your active SSH port (`maxretry = 5`, `findtime = 10m`, `bantime = 1h`).
-9. **DNS — Cloudflare + Google (optional):** Lets you choose configured global resolvers for `systemd-resolved`: **IPv4 only (`1`)**, **IPv6 only (`2`)**, or **both (`3`, default)** (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `2606:4700:4700::1111`, `2606:4700:4700::1001`, `2001:4860:4860::8888`, `2001:4860:4860::8844`). Resets prior global `DNS=` / `FallbackDNS=` entries without changing per-interface network DNS, updates `/etc/resolv.conf`, verifies resolution, and rolls back on failure.
-10. **Disable SSH Socket (optional):** Disables Ubuntu 24.04 systemd `ssh.socket` activation and switches to standalone `ssh.service` (`sshd`) while preserving your configured SSH port.
-11. **System & Kernel Update (optional):** Runs non-interactive `apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y` (waiting automatically for `dpkg` locks).
-12. **Swap 2 GB (optional):** Creates a `2 GB` `/swapfile` (`0600`), persists it in `/etc/fstab`, and tunes `vm.swappiness=10` (automatically skipped if `zram` is active so zram settings are preserved).
-
-**Automatic System Optimizations & Safeguards:**
-* **File Descriptor Limits (`ulimit`):** Raises `nofile` limits to `65535` (soft) / `524288+` (hard, never downgrading higher OS defaults such as `1048576`) for the process, PAM (`/etc/security/limits.d/99-custom.conf`), and dedicated systemd drop-ins for `x-ui`/`telemt`, while keeping systemd's global default soft limit safe (`1024`) when BBR, 3x-ui, or telemt is selected.
-* **Conntrack & Journald Tuning:** Dynamically scales `nf_conntrack_max` (`65536–262144+` by RAM), `hashsize`, and 30s TCP conntrack wait timeouts when `nf_conntrack` is active, and caps systemd journal disk usage at `SystemMaxUse=200M` / `MaxRetentionSec=7day`.
-* **Essential Utilities:** Installs `curl`, `wget`, `htop`, `iftop`, `iotop`, `net-tools`, `dnsutils`, `jq`, `socat`, `tar`, `unzip`, and `ca-certificates` during system updates or network/proxy setup.
-
----
-
-## 🚀 Installation
-
-Run as **root** on Debian or Ubuntu. To change the SSH port, run from an SSH session with `SSH_CONNECTION` available. When using sudo, prepend `sudo --preserve-env=SSH_CONNECTION` to `bash` if allowed by your sudo policy.
+[![Release](https://img.shields.io/github/v/release/ohneRE-L/fast-vps-setup)](https://github.com/ohneRE-L/fast-vps-setup/releases/latest)
+[![CI](https://github.com/ohneRE-L/fast-vps-setup/actions/workflows/build.yml/badge.svg)](https://github.com/ohneRE-L/fast-vps-setup/actions/workflows/build.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/ohneRE-L/fast-vps-setup)](go.mod)
+![Arch](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-informational)
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"
 ```
 
-`install.sh` downloads the matching release binary (`amd64` / `arm64`), verifies its SHA-256 hash against `checksums.txt` (fail-closed), installs it to `/usr/local/bin/setup_server`, and launches the interactive setup. To pin a specific release tag, set `FAST_VPS_VERSION=vX.Y.Z`.
+## Requirements
 
----
+- Debian 11/12 or Ubuntu 22.04/24.04, `amd64` or `arm64`.
+- Root privileges.
+- An SSH session with `SSH_CONNECTION` set, if you change the SSH port or disable password login. With sudo, use `sudo --preserve-env=SSH_CONNECTION bash -c "..."` if your sudo policy allows it.
 
-## 🔑 After Installation
+## Quick start
 
-The summary lists each component and the SSH port. Exit codes are `0` for success or a normal skip, `2` for warnings, and `1` for errors. Errors take precedence. After successful 3x-ui setup the summary includes the following items.
+1. Run the install command above.
+2. Choose the interface language: Russian (`1`) or English (`2`).
+3. Pick components from the menu. Accepted input: lists separated by commas, spaces or semicolons, ranges such as `1-4,7,12`, `all` for everything, `0` to exit.
+4. Read the summary, then test a new SSH login in a second terminal before closing the current one.
 
-* **Panel URL** and the SSH tunnel command in local mode
-* **Login** (randomly generated)
-* **Password** (randomly generated)
-* **`x-ui` CLI command** available in the console
+`install.sh` downloads the release binary for your architecture, checks its SHA-256 against `checksums.txt` and stops on any mismatch or download error. It then installs the binary to `/usr/local/bin/setup_server` and starts it. To pin a release, set `FAST_VPS_VERSION=vX.Y.Z`.
 
-The default choice `1` binds 3x-ui to `127.0.0.1:3`. Run the printed SSH command on your computer, keep it running, then open `http://127.0.0.1:8080/<secret_path>/`. Choice `2` allows public HTTP on port `3`. Configure TLS before sending credentials over a public network.
+## Components
 
-Keep the current session open until you have tested a second SSH login. The local SSH banner check cannot verify your provider’s firewall. Reboot after kernel updates or enabling BBR.
+| # | Component | What it does | Ports |
+|---|---|---|---|
+| 1 | SSH port | Moves SSH to a custom port, rolls back on failure | custom |
+| 2 | SSH key | Installs a key and disables passwords once key login is verified | — |
+| 3 | UFW | Default deny incoming, SSH rule first, labeled service rules | see [Ports](#ports-and-ufw) |
+| 4 | 3x-ui | Panel with random login, password and URL path | 3, 443, 10443 |
+| 5 | telemt | Installs telemt | 443, 8443 |
+| 6 | WARP Watchdog | Restarts a pre-installed Cloudflare WARP when it stops responding | 40000 (local) |
+| 7 | BBR | BBR + `fq`, TCP buffers sized by RAM, TCP Fast Open | — |
+| 8 | Fail2Ban | `[sshd]` jail on the active SSH port | — |
+| 9 | DNS | Cloudflare + Google via `systemd-resolved`: IPv4, IPv6 or both | — |
+| 10 | Disable SSH socket | Switches from `ssh.socket` to `ssh.service` | — |
+| 11 | System update | `apt-get update`, `dist-upgrade`, `autoremove` | — |
+| 12 | Swap | 2 GB `/swapfile`, `vm.swappiness=10` | — |
 
----
+<details>
+<summary>Component details</summary>
 
-# Fast VPS Setup [RU]
+1. **SSH port.** Accepts ports `1–65535` except the reserved `3`, `443`, `8443`, `9000`, `10443` and `40000`. Works with classic `sshd` / `ssh.service` and with `ssh.socket` on Ubuntu 22.04/24.04. If UFW is active, the new port is allowed first. The config is checked with `sshd -t` and `sshd -T`, including `ListenAddress`, and the SSH banner is checked on the new port. Any failure restores the previous config. An existing Fail2Ban `[sshd]` jail is moved to the new port.
+2. **SSH key.** Validates the key with `ssh-keygen` and installs it for `root` and `SUDO_USER`. Runs `sshd -T -C` for the client address and target port, then disables password and keyboard-interactive login. If `SSH_CONNECTION` is missing or invalid, the key is installed and current login methods stay enabled.
+3. **UFW.** Sets `default deny incoming` / `allow outgoing`, prepends the SSH rule, removes the old SSH rule after a port change and adds the rules listed in [Ports and UFW](#ports-and-ufw).
+4. **3x-ui.** Installs the panel on port `3` with a random login, password and Web Base Path, sets up the `x-ui` command and enables `systemd-timesyncd` for TLS / VLESS / Reality.
+5. **telemt.** Installs telemt on port `8443` and enables `systemd-timesyncd`.
+6. **WARP Watchdog.** Checks `warp-svc` / `warp-cli` on local port `40000` every minute with `/usr/local/bin/warp-watchdog.sh`, a `cron` job under `flock` and weekly `logrotate` for `/var/log/warp-watchdog.log`.
+7. **BBR.** Enables `tcp_bbr` + `fq`, sets TCP buffers between 8 MB and 64 MB depending on RAM, `tcp_fastopen=3`, MTU probing, socket reuse and tunnel keepalives in `/etc/sysctl.d/99-bbr.conf`.
+8. **Fail2Ban.** Installs `fail2ban` and `python3-systemd`, enables the systemd `[sshd]` jail with `maxretry = 5`, `findtime = 10m`, `bantime = 1h`.
+9. **DNS.** Mode `1` sets IPv4 only, `2` IPv6 only, `3` both (default). Servers: `1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `2606:4700:4700::1111`, `2606:4700:4700::1001`, `2001:4860:4860::8888`, `2001:4860:4860::8844`. Resets earlier global `DNS=` / `FallbackDNS=` without touching per-interface DNS and points `/etc/resolv.conf` to `systemd-resolved`. Resolution is verified with a real query to the first three nameservers, as glibc uses them. On failure the previous state is restored. An immutable `/etc/resolv.conf` is left untouched.
+10. **Disable SSH socket.** Turns off `ssh.socket` activation on Ubuntu 24.04 and runs `ssh.service` on the configured port.
+11. **System update.** Non-interactive `apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y`. Waits for `dpkg` locks. `autoremove` is skipped if the upgrade fails.
+12. **Swap.** Creates a `2 GB` `/swapfile` with mode `0600`, adds it to `/etc/fstab` and sets `vm.swappiness=10`. Checks free space first. Skipped when `zram` is active. If another swap is already active, only `vm.swappiness` is set.
 
-Автоматизированная утилита на **Go** для быстрой, надёжной и безопасной настройки нового **Debian / Ubuntu** VPS-сервера (`amd64` / `arm64`) одной командой.
+</details>
 
-**Выбор языка:** Поддерживаются **русский (`1`)** и **английский (`2`)** языки (выбирается при запуске).
+<details>
+<summary>Automatic tuning</summary>
 
-## 🛠 Возможности и компоненты
+- **File descriptor limits.** Raises `nofile` to `65535` soft and at least `524288` hard, without lowering higher OS defaults such as `1048576`. Applies to the process, PAM (`/etc/security/limits.d/99-custom.conf`) and systemd drop-ins for `x-ui` / `telemt`. Runs when BBR, 3x-ui or telemt is selected.
+- **Conntrack.** When `nf_conntrack` is loaded, scales `nf_conntrack_max` (65536–262144+ by RAM) and `hashsize`, and sets 30 s TCP wait timeouts.
+- **Journald.** Limits the journal to `SystemMaxUse=200M` and `MaxRetentionSec=7day`.
+- **Utilities.** Installs `curl`, `wget`, `htop`, `iftop`, `iotop`, `net-tools`, `dnsutils`, `jq`, `socat`, `tar`, `unzip` and `ca-certificates` during updates or network setup.
 
-На старте открывается интерактивное **меню из 12 компонентов** с поддержкой списков через запятую/пробел/точку с запятой, диапазонов (например, `1-4,7,12`), ключевого слова `'all'` (выбрать всё) и выхода по `0`:
+</details>
 
-1. **Смена порта SSH (опционально):** Переносит SSH на выбранный порт (`1–65535`) с защитой от конфликтов с зарезервированными портами (`3`, `443`, `8443`, `9000`, `10443`, `40000`). Полностью поддерживает как классический `sshd`/`ssh.service`, так и `ssh.socket` в Ubuntu 22.04/24.04, заранее открывает новый порт в активном UFW, проверяет конфигурацию через `sshd -t` / `sshd -T` с автоматическим откатом при ошибке и синхронизирует порт в существующем jail `[sshd]` Fail2Ban.
-2. **Установка SSH-ключа.** Утилита проверяет ключ через `ssh-keygen`, добавляет его для `root` и пользователя `SUDO_USER`, затем проверяет `sshd -T -C` для адреса клиента и целевого порта. Парольный и keyboard-interactive вход отключаются после успешной проверки. Если `SSH_CONNECTION` отсутствует или некорректна, ключ устанавливается с сохранением текущих способов входа.
-3. **Настройка Firewall (UFW, опционально):** Включает политику `deny incoming` / `allow outgoing`, добавляет правило SSH первым (`prepend`) для защиты от блокировки, автоматически удаляет старое правило при смене порта и настраивает порты с комментариями:
-   * **SSH** (`<порт>/tcp`, `#SSH`) — текущий или новый порт SSH.
-   * **443** (`443/tcp` и `443/udp`, `#VPN`) — открывается при выборе или наличии **3x-ui** / **telemt**.
-   * **3/tcp** (`#PANEL`) — открывается после успешной настройки 3x-ui при явном выборе публичного доступа.
-   * **10443/tcp** (`#SUBSCRIPTION`) — подписки 3x-ui (открывается при выборе или наличии **3x-ui**).
-   * **8443/tcp** (`#telemt`) — открывается при выборе или наличии **telemt**.
-   * **9000** (`deny`, `#nginx`) и **40000** (`deny`, `#warp`) — явно закрываются для внешнего доступа.
-4. **Установка 3x-ui (опционально):** Устанавливает панель **3x-ui** на порт `3`, генерирует криптостойкие случайные **логин**, **пароль** и **секретный путь** (Web Base Path), настраивает консольную команду `x-ui` и включает синхронизацию времени `systemd-timesyncd` (необходима для TLS / VLESS / Reality).
-5. **Установка telemt (опционально):** Устанавливает **telemt** на порт `8443` и включает `systemd-timesyncd`.
-6. **Настройка WARP Watchdog (опционально):** Мониторит предварительно установленный Cloudflare WARP (`warp-svc` / `warp-cli`) на локальном порту `40000` с помощью `/usr/local/bin/warp-watchdog.sh`, ежеминутного задания `cron` с защитой от наложения через `flock` и ротации логов `logrotate` (`/var/log/warp-watchdog.log`).
-7. **Включение BBR + TCP BDP/TFO (опционально):** Активирует `tcp_bbr` + `fq`, динамически подбирает размер TCP-буферов (`8 МБ–64 МБ`) под объём RAM сервера, включает TCP Fast Open (`tcp_fastopen=3`), MTU probing, переиспользование сокетов и keepalive для туннелей (`/etc/sysctl.d/99-bbr.conf`).
-8. **Установка Fail2Ban (опционально):** Устанавливает `fail2ban` + `python3-systemd` и включает systemd-jail `[sshd]` на активном порту SSH (`maxretry = 5`, `findtime = 10m`, `bantime = 1h`).
-9. **Настройка DNS — Cloudflare + Google (опционально):** Позволяет выбрать настраиваемые глобальные серверы для `systemd-resolved`: **только IPv4 (`1`)**, **только IPv6 (`2`)** или **оба (`3`, по умолчанию)** (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `2606:4700:4700::1111`, `2606:4700:4700::1001`, `2001:4860:4860::8888`, `2001:4860:4860::8844`). Сбрасывает предыдущие глобальные `DNS=` / `FallbackDNS=`, не затрагивая DNS сетевых интерфейсов, обновляет симлинк `/etc/resolv.conf`, проверяет разрешение имён и откатывает изменения при ошибке.
-10. **Отключение SSH Socket (опционально):** Отключает активацию через `ssh.socket` (появившуюся в Ubuntu 24.04) и переводит SSH на классическую службу `ssh.service` (`sshd`) с сохранением настроенного порта.
-11. **Обновление пакетов и ядра (опционально):** Выполняет неинтерактивное обновление `apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y` (с автоматическим ожиданием освобождения блокировок `dpkg`).
-12. **Настройка Swap 2 GB (опционально):** Создаёт файл подкачки `/swapfile` на `2 ГБ` (`0600`), прописывает его в `/etc/fstab` и задаёт `vm.swappiness=10` (автоматически пропускается при активном `zram`, чтобы не нарушать его работу).
+## Ports and UFW
 
-**Автоматические системные оптимизации и защита:**
-* **Лимиты файловых дескрипторов (`ulimit`):** Повышает `nofile` до `65535` (soft) / `524288+` (hard, не снижая более высокие дефолты ОС вроде `1048576`) для текущего процесса, PAM-сессий (`/etc/security/limits.d/99-custom.conf`) и отдельных systemd drop-in'ов для `x-ui`/`telemt`, сохраняя безопасный глобальный soft-лимит `1024` в systemd при выборе BBR, 3x-ui или telemt.
-* **Оптимизация Conntrack и Journald:** Масштабирует `nf_conntrack_max` (`65536–262144+` по объёму RAM), `hashsize` и 30-секундные TCP wait-таймауты при активном модуле `nf_conntrack`, а также ограничивает размер журналов systemd (`SystemMaxUse=200M`, `MaxRetentionSec=7day`).
-* **Базовый набор утилит:** Автоматически устанавливает `curl`, `wget`, `htop`, `iftop`, `iotop`, `net-tools`, `dnsutils`, `jq`, `socat`, `tar`, `unzip` и `ca-certificates` при обновлении системы или установке сетевых компонентов.
+| Port | Protocol | Label | Opened when |
+|---|---|---|---|
+| SSH port | tcp | `SSH` | Always, as the first rule |
+| 443 | tcp, udp | `VPN` | 3x-ui or telemt is selected or installed |
+| 3 | tcp | `PANEL` | 3x-ui is set up with public access (choice `2`) |
+| 10443 | tcp | `SUBSCRIPTION` | 3x-ui is selected or installed |
+| 8443 | tcp | `telemt` | telemt is selected or installed |
+| 9000 | — | `nginx` | Always denied |
+| 40000 | — | `warp` | Always denied |
 
----
+## After installation
 
-## 🚀 Установка
+The summary shows the result of each component and the SSH port. After a successful 3x-ui setup it also shows the panel URL, the random login and password, and the SSH tunnel command for local mode. The `x-ui` command is available in the server console.
 
-Запустите команду от имени **root** на Debian или Ubuntu. Для смены порта выполняйте команду из SSH-сессии с доступной переменной `SSH_CONNECTION`. При запуске через sudo добавьте перед `bash` команду `sudo --preserve-env=SSH_CONNECTION`, если это разрешено политикой sudo.
+**Panel access.** By default (choice `1`) the panel listens on `127.0.0.1:3`. Run the printed SSH command on your computer, keep it running and open `http://127.0.0.1:8080/<secret_path>/`. Choice `2` exposes HTTP on port `3`.
+
+**Exit codes.** Errors take precedence over warnings.
+
+| Code | Meaning |
+|---|---|
+| `0` | Success or a normal skip |
+| `1` | At least one error |
+| `2` | Warnings, no errors |
+
+## Security
+
+> [!WARNING]
+> Keep the current SSH session open until you have logged in from a second terminal. The local banner check cannot see your provider's firewall.
+
+> [!CAUTION]
+> Public panel mode (choice `2`) serves HTTP without TLS. Configure TLS before sending credentials over a public network.
+
+> [!NOTE]
+> Reboot after a kernel update or after enabling BBR.
+
+## Build from source
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/main/install.sh)"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o setup_server .
+go vet ./... && go test ./...
 ```
 
-Скрипт `install.sh` скачивает бинарный файл под архитектуру сервера (`amd64` / `arm64`), обязательно проверяет его SHA-256 хэш по `checksums.txt` (fail-closed), атомарно устанавливает в `/usr/local/bin/setup_server` и запускает интерактивную настройку. Для установки конкретной версии можно задать `FAST_VPS_VERSION=vX.Y.Z`.
-
----
-
-## 🔑 После установки
-
-В сводке показаны результаты по компонентам и порт SSH. Коды выхода — `0` при успехе или штатном пропуске, `2` при предупреждениях и `1` при ошибках. Ошибки имеют приоритет. После успешной настройки 3x-ui в сводке также появятся следующие данные.
-
-* **Ссылка на панель** и команда SSH-туннеля для локального режима
-* **Логин** (сгенерирован случайно)
-* **Пароль** (сгенерирован случайно)
-* **Команда `x-ui`**, доступная в консоли сервера
-
-По умолчанию (вариант `1`) панель слушает `127.0.0.1:3`. Запустите выведенную команду SSH на своём компьютере, оставьте терминал открытым и перейдите по адресу `http://127.0.0.1:8080/<секретный_путь>/`. Вариант `2` включает публичный HTTP на порту `3`. Настройте TLS перед передачей учётных данных через публичную сеть.
-
-Оставьте текущую сессию открытой до проверки входа во втором терминале. Локальная проверка ответа SSH не охватывает сетевой экран провайдера. После обновления ядра или включения BBR рекомендуется перезагрузка.
+GitHub Actions runs `go vet`, `go test` (including `386`) and `shellcheck install.sh` on every push and pull request. Tags matching `v*` publish `setup_server_amd64`, `setup_server_arm64` and `checksums.txt` to [Releases](https://github.com/ohneRE-L/fast-vps-setup/releases).

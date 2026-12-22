@@ -2010,13 +2010,39 @@ func TestSanitizePostgresDSNAndPgpass(t *testing.T) {
 }
 
 func TestParseResolvConfServers(t *testing.T) {
-	config := "# nameserver 1.2.3.4\n; nameserver 9.9.9.9\n" +
-		"nameserver invalid\n nameserver\t127.0.0.53 # stub\n" +
-		"nameserver ::ffff:127.0.0.53\nnameserver 2001:0db8::53\r\n" +
-		"nameserver fe80::1%eth0\nnameserver 192.0.2.1 extra\n"
-	want := []string{"127.0.0.53", "2001:db8::53", "fe80::1%eth0"}
-	if got := parseResolvConfServers(config); !reflect.DeepEqual(got, want) {
-		t.Fatalf("nameservers = %v, want %v", got, want)
+	tests := []struct {
+		name   string
+		config string
+		want   []string
+	}{
+		{
+			name: "ignores comments and invalid lines without consuming MAXNS slots",
+			config: "# nameserver 1.2.3.4\n; nameserver 9.9.9.9\n" +
+				"nameserver invalid\nnameserver 192.0.2.1 extra\n" +
+				" nameserver\t127.0.0.53 # stub\n" +
+				"nameserver 2001:0db8::53\r\n" +
+				"nameserver fe80::1%eth0\n",
+			want: []string{"127.0.0.53", "2001:db8::53", "fe80::1%eth0"},
+		},
+		{
+			name: "caps at first three valid nameservers",
+			config: "nameserver 1.1.1.1\nnameserver 1.0.0.1\n" +
+				"nameserver 8.8.8.8\nnameserver 8.8.4.4\n",
+			want: []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"},
+		},
+		{
+			name: "duplicate within first three consumes MAXNS slot before deduplication",
+			config: "nameserver 127.0.0.53\nnameserver ::ffff:127.0.0.53\n" +
+				"nameserver 2001:0db8::53\nnameserver 198.51.100.53\n",
+			want: []string{"127.0.0.53", "2001:db8::53"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseResolvConfServers(tc.config); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("nameservers = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -913,6 +913,56 @@ printf 'tcp LISTEN 0 128 127.0.0.53%%lo:53 0.0.0.0:* users:(("systemd-resolve",p
 	if err != nil || strings.Join(endpoints, ",") != "[2001:db8::53]:53,192.0.2.53:53" {
 		t.Fatalf("unexpected resolver fallback: %v, %v", endpoints, err)
 	}
+
+	for _, tc := range []struct {
+		name      string
+		contents  string
+		responder string
+		wantCalls string
+		wantErr   bool
+	}{
+		{
+			name:      "only third nameserver responds succeeds",
+			contents:  "nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver 192.0.2.4\n",
+			responder: "192.0.2.3:53",
+			wantCalls: "192.0.2.1:53,192.0.2.2:53,192.0.2.3:53",
+			wantErr:   false,
+		},
+		{
+			name:      "only fourth nameserver responds fails",
+			contents:  "nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver 192.0.2.4\n",
+			responder: "192.0.2.4:53",
+			wantCalls: "192.0.2.1:53,192.0.2.2:53,192.0.2.3:53",
+			wantErr:   true,
+		},
+		{
+			name:      "duplicate in first three still blocks fourth nameserver",
+			contents:  "nameserver 192.0.2.1\nnameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.4\n",
+			responder: "192.0.2.4:53",
+			wantCalls: "192.0.2.1:53,192.0.2.2:53",
+			wantErr:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(target, []byte(tc.contents), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var gotCalls []string
+			err := verifyResolvServers(resolvPath, func(_ context.Context, address string) error {
+				gotCalls = append(gotCalls, address)
+				if address == tc.responder {
+					return nil
+				}
+				return errors.New("unreachable")
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if strings.Join(gotCalls, ",") != tc.wantCalls {
+				t.Fatalf("queried %v, want %s", gotCalls, tc.wantCalls)
+			}
+		})
+	}
 }
 
 func TestConfigureDNSRollbackAndVerification(t *testing.T) {

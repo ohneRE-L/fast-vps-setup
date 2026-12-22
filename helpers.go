@@ -1771,8 +1771,10 @@ func ensureFail2BanSSHDConfig(existing, sshPort string) string {
 }
 
 func parseResolvConfServers(config string) []string {
+	const maxResolvNameservers = 3
 	var servers []string
-	seen := make(map[netip.Addr]bool)
+	seen := make(map[netip.Addr]bool, maxResolvNameservers)
+	valid := 0
 	for _, line := range strings.Split(config, "\n") {
 		if i := strings.IndexAny(line, "#;"); i >= 0 {
 			line = line[:i]
@@ -1789,6 +1791,9 @@ func parseResolvConfServers(config string) []string {
 		if !seen[ip] {
 			seen[ip] = true
 			servers = append(servers, ip.String())
+		}
+		if valid++; valid == maxResolvNameservers {
+			break
 		}
 	}
 	return servers

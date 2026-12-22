@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -1767,6 +1768,30 @@ func ensureFail2BanSSHDConfig(existing, sshPort string) string {
 	}
 	lines = append(lines[:insertAfterIdx+1], append(add, lines[insertAfterIdx+1:]...)...)
 	return strings.Join(lines, "\n")
+}
+
+func parseResolvConfServers(config string) []string {
+	var servers []string
+	seen := make(map[netip.Addr]bool)
+	for _, line := range strings.Split(config, "\n") {
+		if i := strings.IndexAny(line, "#;"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "nameserver" {
+			continue
+		}
+		ip, err := netip.ParseAddr(fields[1])
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !seen[ip] {
+			seen[ip] = true
+			servers = append(servers, ip.String())
+		}
+	}
+	return servers
 }
 
 func buildDNSConfig(mode string) string {

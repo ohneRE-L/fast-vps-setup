@@ -2009,6 +2009,17 @@ func TestSanitizePostgresDSNAndPgpass(t *testing.T) {
 	})
 }
 
+func TestParseResolvConfServers(t *testing.T) {
+	config := "# nameserver 1.2.3.4\n; nameserver 9.9.9.9\n" +
+		"nameserver invalid\n nameserver\t127.0.0.53 # stub\n" +
+		"nameserver ::ffff:127.0.0.53\nnameserver 2001:0db8::53\r\n" +
+		"nameserver fe80::1%eth0\nnameserver 192.0.2.1 extra\n"
+	want := []string{"127.0.0.53", "2001:db8::53", "fe80::1%eth0"}
+	if got := parseResolvConfServers(config); !reflect.DeepEqual(got, want) {
+		t.Fatalf("nameservers = %v, want %v", got, want)
+	}
+}
+
 func TestBuildDNSConfig(t *testing.T) {
 	v4 := "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
 	v6 := "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"

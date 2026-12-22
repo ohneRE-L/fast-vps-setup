@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -803,6 +806,115 @@ func TestUFWAllowsSSHBeforeDeny(t *testing.T) {
 	}
 }
 
+func TestDNSQueryUsesConfiguredSocket(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	go func() {
+		packet := make([]byte, 4096)
+		for {
+			n, peer, err := socket.ReadFrom(packet)
+			if err != nil {
+				return
+			}
+			// Respond to the NS question without copying any EDNS additional records.
+			end := 12
+			for end < n && packet[end] != 0 {
+				end += int(packet[end]) + 1
+			}
+			if end+5 > n {
+				continue
+			}
+			response := append([]byte(nil), packet[:end+5]...)
+			binary.BigEndian.PutUint16(response[2:4], 0x8180)
+			binary.BigEndian.PutUint16(response[6:8], 1)
+			binary.BigEndian.PutUint16(response[10:12], 0)
+			// One NS record pointing to ns.<queried name>.
+			response = append(response, 0xc0, 0x0c, 0, 2, 0, 1, 0, 0, 0, 60, 0, 5, 2, 'n', 's', 0xc0, 0x0c)
+			_, _ = socket.WriteTo(response, peer)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := queryDNSSocket(ctx, socket.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := socket.LocalAddr().String()
+	if err := socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctxDown, cancelDown := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDown()
+	if err := queryDNSSocket(ctxDown, endpoint); err == nil {
+		t.Fatal("accepted a closed DNS endpoint")
+	}
+}
+
+func TestVerifyResolvServersChecksOwnersAndQueriesLinkedFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	resolvPath := filepath.Join(dir, "resolv.conf")
+	target := filepath.Join(dir, "actual.conf")
+	if err := os.Symlink(target, resolvPath); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"systemctl": "#!/bin/sh\necho 1234\n",
+		"ss": `#!/bin/sh
+printf 'udp UNCONN 0 0 127.0.0.53%%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=%s,fd=10))\n' "$STUB_PID"
+if [ "$STUB_UDP_ONLY" = yes ]; then exit 0; fi
+printf 'tcp LISTEN 0 128 127.0.0.53%%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=%s,fd=11))\n' "$STUB_PID"
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := func(_ context.Context, address string) error {
+		t.Fatalf("unexpected DNS query to %s", address)
+		return nil
+	}
+	for _, contents := range []string{"# nameserver 1.1.1.1\n", "nameserver 127.0.0.53\n"} {
+		if err := os.WriteFile(target, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("STUB_PID", "12345")
+		if err := verifyResolvServers(resolvPath, query); err == nil {
+			t.Fatal("accepted missing DNS servers or a foreign stub process")
+		}
+	}
+	t.Setenv("STUB_PID", "1234")
+	t.Setenv("STUB_UDP_ONLY", "yes")
+	if err := verifyResolvServers(resolvPath, query); err == nil {
+		t.Fatal("accepted a stub with no TCP listener")
+	}
+	t.Setenv("STUB_UDP_ONLY", "")
+	if err := verifyResolvServers(resolvPath, func(_ context.Context, address string) error {
+		if address != "127.0.0.53:53" {
+			t.Fatalf("queried %s instead of the configured stub", address)
+		}
+		return errors.New("DNS socket unavailable")
+	}); err == nil || !strings.Contains(err.Error(), "DNS socket unavailable") {
+		t.Fatalf("expected DNS socket failure, got %v", err)
+	}
+	if err := os.WriteFile(target, []byte("nameserver 2001:db8::53\nnameserver 192.0.2.53\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var endpoints []string
+	err := verifyResolvServers(resolvPath, func(_ context.Context, address string) error {
+		endpoints = append(endpoints, address)
+		if address != "192.0.2.53:53" {
+			return errors.New("no route")
+		}
+		return nil
+	})
+	if err != nil || strings.Join(endpoints, ",") != "[2001:db8::53]:53,192.0.2.53:53" {
+		t.Fatalf("unexpected resolver fallback: %v, %v", endpoints, err)
+	}
+}
+
 func TestConfigureDNSRollbackAndVerification(t *testing.T) {
 	v4Config := buildDNSConfig("1")
 	v6Config := buildDNSConfig("2")
@@ -824,7 +936,7 @@ func TestConfigureDNSRollbackAndVerification(t *testing.T) {
 			wasEnabled:  true,
 			wantConfig:  v6Config,
 			wantEnabled: "enabled",
-			wantTrace:   "is-active\nis-enabled\nrestart\nquery\n",
+			wantTrace:   "is-active\nis-enabled\nrestart\n",
 			wantResolv:  "stub",
 		},
 		{
@@ -846,7 +958,7 @@ func TestConfigureDNSRollbackAndVerification(t *testing.T) {
 			wantErr:     true,
 			wantConfig:  v4Config,
 			wantEnabled: "enabled",
-			wantTrace:   "is-active\nis-enabled\nrestart\nquery\nquery\nrestart\n",
+			wantTrace:   "is-active\nis-enabled\nrestart\nrestart\n",
 			wantResolv:  "orig",
 		},
 		{
@@ -898,6 +1010,10 @@ func TestConfigureDNSRollbackAndVerification(t *testing.T) {
 			if err := os.Symlink(origResolv, resolvLink); err != nil {
 				t.Fatal(err)
 			}
+			oldTmp := resolvLink + ".fast-vps-tmp"
+			if err := os.WriteFile(oldTmp, []byte("unrelated file"), 0600); err != nil {
+				t.Fatal(err)
+			}
 
 			for name, script := range map[string]string{
 				"systemctl": `echo "$1" >> "$TRACE"
@@ -922,17 +1038,24 @@ case "$1" in
     fi ;;
 esac
 `,
-				"resolvectl": `echo "$1" >> "$TRACE"
-if [ "$FAIL_STAGE" = query ]; then echo "resolve failed" >&2; exit 1; fi
-exit 0
-`,
 			} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			err := installAndConfigureDNS(dnsConf, resolvLink, "2", true, nil, func() (string, error) { return stubResolv, nil })
+			err := installAndConfigureDNS(dnsConf, resolvLink, "2", true, nil, func() (string, error) { return stubResolv, nil }, func(path string) error {
+				if path != resolvLink {
+					t.Fatalf("verified the wrong resolv.conf path: %q", path)
+				}
+				if got, err := os.Readlink(path); err != nil || got != stubResolv {
+					t.Fatalf("verified before switching resolv.conf: %q, %v", got, err)
+				}
+				if tc.failStage == "query" {
+					return errors.New("DNS socket unavailable")
+				}
+				return nil
+			})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -952,11 +1075,17 @@ exit 0
 			if dest, err := os.Readlink(resolvLink); err != nil || dest != wantTarget {
 				t.Fatalf("resolv symlink = %q, want %q, err=%v", dest, wantTarget, err)
 			}
+			if data, err := os.ReadFile(oldTmp); err != nil || string(data) != "unrelated file" {
+				t.Fatalf("former temp path overwritten: %q, %v", data, err)
+			}
+			if matches, err := filepath.Glob(filepath.Join(dir, ".fast-vps-resolv-*")); err != nil || len(matches) != 0 {
+				t.Fatalf("left temporary DNS paths: %v, %v", matches, err)
+			}
 		})
 	}
 }
 
-func TestDNSFirstInstallPermissionsStopErrorAndOldResolvectl(t *testing.T) {
+func TestDNSFirstInstallPermissionsAndStopError(t *testing.T) {
 	t.Run("first install failure restores pre-install resolv.conf and mode under umask 0077", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("PATH", dir)
@@ -973,6 +1102,10 @@ func TestDNSFirstInstallPermissionsStopErrorAndOldResolvectl(t *testing.T) {
 		if err := os.Chmod(resolvPath, 0644); err != nil {
 			t.Fatal(err)
 		}
+		oldTmp := resolvPath + ".fast-vps-tmp"
+		if err := os.WriteFile(oldTmp, []byte("unrelated file"), 0600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(stubPath, []byte("nameserver 127.0.0.53\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -984,7 +1117,6 @@ case "$1" in
 esac
 exit 0
 `,
-			"resolvectl": "echo 'resolve failed' >&2; exit 1\n",
 		} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
 				t.Fatal(err)
@@ -997,13 +1129,18 @@ exit 0
 		err := installAndConfigureDNS(dnsConf, resolvPath, "1", false, func() error {
 			// Simulate Debian's systemd-resolved postinst overwriting /etc/resolv.conf.
 			return os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0644)
-		}, func() (string, error) { return stubPath, nil })
+		}, func() (string, error) { return stubPath, nil }, func(string) error {
+			return errors.New("DNS socket unavailable")
+		})
 		if err == nil {
 			t.Fatal("expected error from failing DNS lookup")
 		}
 		got, readErr := os.ReadFile(resolvPath)
 		if readErr != nil || string(got) != origContent {
 			t.Fatalf("resolv.conf = %q, want %q, err=%v", got, origContent, readErr)
+		}
+		if data, err := os.ReadFile(oldTmp); err != nil || string(data) != "unrelated file" {
+			t.Fatalf("former temp path overwritten during regular-file restore: %q, %v", data, err)
 		}
 		fi, statErr := os.Lstat(resolvPath)
 		if statErr != nil || fi.Mode().Perm() != 0644 {
@@ -1075,7 +1212,7 @@ esac
 			_ = os.WriteFile(activeFile, []byte("active\n"), 0600)
 			_ = os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0644)
 			return errors.New("dpkg configure failed")
-		}, func() (string, error) { return filepath.Join(dir, "stub"), nil })
+		}, func() (string, error) { return filepath.Join(dir, "stub"), nil }, nil)
 		if err == nil || !strings.Contains(err.Error(), "dpkg configure failed") {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1105,7 +1242,7 @@ esac
 		}
 		err := installAndConfigureDNS(filepath.Join(dir, "dns.conf"), resolvPath, "1", false, func() error {
 			return errors.New("apt download failed")
-		}, func() (string, error) { return filepath.Join(dir, "stub"), nil })
+		}, func() (string, error) { return filepath.Join(dir, "stub"), nil }, nil)
 		if err == nil || !strings.Contains(err.Error(), "apt download failed") {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1152,40 +1289,13 @@ exit 0
 		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
 			t.Fatal(err)
 		}
-		err := installAndConfigureDNS(dnsConf, resolvPath, "1", true, nil, func() (string, error) { return stubPath, nil })
+		err := installAndConfigureDNS(dnsConf, resolvPath, "1", true, nil, func() (string, error) { return stubPath, nil }, nil)
 		if err == nil || !strings.Contains(err.Error(), "Failed to connect to bus") {
 			t.Fatalf("expected rollback is-active bus error to be preserved, got %v", err)
 		}
 		calls, _ := os.ReadFile(trace)
 		if !strings.Contains(string(calls), "stop\n") {
 			t.Fatalf("expected stop attempt even when rollback is-active failed, got %q", calls)
-		}
-	})
-
-	t.Run("old resolvectl without --cache=no falls back cleanly", func(t *testing.T) {
-		dir := t.TempDir()
-		t.Setenv("PATH", dir)
-		trace := filepath.Join(dir, "trace")
-		t.Setenv("TRACE", trace)
-		script := `echo "$*" >> "$TRACE"
-for arg in "$@"; do
-  if [ "$arg" = "--cache=no" ]; then
-    echo "resolvectl: unrecognized option '--cache=no'" >&2
-    exit 1
-  fi
-done
-exit 0
-`
-		if err := os.WriteFile(filepath.Join(dir, "resolvectl"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := verifyDNSResolution(); err != nil {
-			t.Fatalf("expected fallback resolvectl query to succeed, got %v", err)
-		}
-		calls, _ := os.ReadFile(trace)
-		want := "query --cache=no cloudflare.com\nquery cloudflare.com\n"
-		if string(calls) != want {
-			t.Fatalf("resolvectl calls = %q, want %q", calls, want)
 		}
 	})
 
@@ -1218,7 +1328,7 @@ exit 0
 		}
 		err := installAndConfigureDNS(dnsConf, resolvPath, "1", true, nil, func() (string, error) {
 			return filepath.Join(dir, "stub-resolv.conf"), nil
-		})
+		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "non-regular") {
 			t.Fatalf("expected non-regular path rejection, got %v", err)
 		}
@@ -1227,4 +1337,52 @@ exit 0
 			t.Fatalf("systemctl calls = %q, want only is-active and is-enabled, err=%v", calls, readErr)
 		}
 	})
+}
+
+func TestDNSPreservesImmutableResolvConf(t *testing.T) {
+	chattr, err := exec.LookPath("chattr")
+	if err != nil {
+		t.Skip("chattr unavailable")
+	}
+	dir := t.TempDir()
+	resolvPath := filepath.Join(dir, "resolv.conf")
+	original := []byte("nameserver 192.0.2.1\n")
+	if err := os.WriteFile(resolvPath, original, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(chattr, "+i", resolvPath).CombinedOutput(); err != nil {
+		t.Skipf("immutable flag unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command(chattr, "-i", resolvPath).CombinedOutput(); err != nil {
+			t.Errorf("clear test immutable flag: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	})
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	script := "#!/bin/sh\ncase \"$1\" in\nis-active) echo active ;;\nis-enabled) echo enabled ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dnsConf := filepath.Join(dir, "dns.conf")
+	if err := os.WriteFile(dnsConf, []byte(buildDNSConfig("1")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err = installAndConfigureDNS(dnsConf, resolvPath, "2", true, nil,
+		func() (string, error) { return filepath.Join(dir, "stub.conf"), nil },
+		func(string) error {
+			t.Fatal("verified DNS after a protected file should have blocked the switch")
+			return nil
+		})
+	if !errors.Is(err, syscall.EPERM) || !strings.Contains(err.Error(), "protected against replacement") {
+		t.Fatalf("expected protected-file error, got %v", err)
+	}
+	if got, err := os.ReadFile(resolvPath); err != nil || string(got) != string(original) {
+		t.Fatalf("resolv.conf = %q, err=%v", got, err)
+	}
+	if err := os.Rename(resolvPath, filepath.Join(dir, "moved.conf")); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("immutable flag no longer prevents rename: %v", err)
+	}
+	if got, err := os.ReadFile(dnsConf); err != nil || string(got) != buildDNSConfig("1") {
+		t.Fatalf("DNS configuration was not restored: %q, err=%v", got, err)
+	}
 }

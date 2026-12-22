@@ -1437,29 +1437,11 @@ func (s resolvSnapshot) equal(other resolvSnapshot) bool {
 }
 
 func (s resolvSnapshot) restore() error {
-	tmpPath := s.path + ".fast-vps-tmp"
-	_ = os.Remove(tmpPath)
 	switch s.kind {
 	case "symlink":
-		if err := os.Symlink(s.link, tmpPath); err != nil {
-			return err
-		}
-		if err := os.Rename(tmpPath, s.path); err != nil {
-			_ = os.Remove(tmpPath)
-			return err
-		}
+		return replaceResolvSymlink(s.link, s.path)
 	case "regular":
-		if err := os.WriteFile(tmpPath, s.data, s.perm); err != nil {
-			return err
-		}
-		if err := os.Chmod(tmpPath, s.perm); err != nil {
-			_ = os.Remove(tmpPath)
-			return err
-		}
-		if err := os.Rename(tmpPath, s.path); err != nil {
-			_ = os.Remove(tmpPath)
-			return err
-		}
+		return replaceResolvFile(s.path, s.data, s.perm)
 	case "none":
 		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 			return err
@@ -1468,66 +1450,149 @@ func (s resolvSnapshot) restore() error {
 	return nil
 }
 
-func isUnsupportedResolvectlCacheFlag(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "unrecognized option") ||
-		strings.Contains(lower, "invalid option") ||
-		strings.Contains(lower, "unknown option") ||
-		strings.Contains(lower, "--cache")
+func replaceResolvFile(dest string, data []byte, perm os.FileMode) error {
+	file, err := os.CreateTemp(filepath.Dir(dest), ".fast-vps-resolv-*")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	_, writeErr := file.Write(data)
+	chmodErr := file.Chmod(perm)
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, chmodErr, closeErr); err != nil {
+		return errors.Join(err, os.Remove(tmp))
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		return errors.Join(err, os.Remove(tmp))
+	}
+	return nil
 }
 
-func runResolvectlQuery(resolvectl string, args []string) (error, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
-	defer cancel()
-	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, resolvectl, args...)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err == nil {
-		return nil, ""
-	}
-	diag := stderr.String()
-	if strings.TrimSpace(diag) == "" {
-		diag = stdout.String()
-	}
-	return fmt.Errorf("%s", formatCmdFailure(err, ctx, diag)), diag
-}
-
-func verifyDNSResolution() error {
-	hosts := []string{"cloudflare.com", "dns.google"}
-	var lastErr error
-	if resolvectl, err := exec.LookPath("resolvectl"); err == nil {
-		useNoCache := true
-		for _, host := range hosts {
-			args := []string{"query"}
-			if useNoCache {
-				args = append(args, "--cache=no")
-			}
-			args = append(args, host)
-			err, diag := runResolvectlQuery(resolvectl, args)
-			if err == nil {
-				return nil
-			}
-			if useNoCache && isUnsupportedResolvectlCacheFlag(diag) {
-				useNoCache = false
-				err, _ = runResolvectlQuery(resolvectl, []string{"query", host})
-				if err == nil {
-					return nil
-				}
-			}
-			lastErr = fmt.Errorf("resolvectl query %s failed: %w", host, err)
+func replaceResolvSymlink(target, dest string) error {
+	for i := 0; i < 5; i++ {
+		suffix, err := generateRandomString(12)
+		if err != nil {
+			return err
 		}
-		return lastErr
+		tmp := filepath.Join(filepath.Dir(dest), ".fast-vps-resolv-"+suffix)
+		if err := os.Symlink(target, tmp); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return err
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			return errors.Join(err, os.Remove(tmp))
+		}
+		return nil
 	}
-	for _, host := range hosts {
-		ctx, cancel := context.WithTimeout(context.Background(), panelDBQueryTimeout)
-		_, lookupErr := net.DefaultResolver.LookupHost(ctx, host)
-		cancel()
-		if lookupErr == nil {
+	return fmt.Errorf("could not create a unique temporary resolv.conf symlink")
+}
+
+const dnsVerificationTimeout = 5 * time.Second
+
+func resolvedOwnsStub(listeners, server, pid string) bool {
+	owner := ",pid=" + pid + ",fd="
+	var udp, tcp bool
+	for _, line := range strings.Split(listeners, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		host, port, err := net.SplitHostPort(fields[4])
+		host, _, _ = strings.Cut(host, "%")
+		if err != nil || host != server || port != "53" {
+			continue
+		}
+		_, processes, _ := strings.Cut(line, "users:")
+		if owners := strings.Count(processes, owner); owners == 0 || owners != strings.Count(processes, ",pid=") {
+			return false
+		}
+		udp = udp || (fields[0] == "udp" && fields[1] == "UNCONN")
+		tcp = tcp || (fields[0] == "tcp" && fields[1] == "LISTEN")
+	}
+	return udp && tcp
+}
+
+func verifyResolvedStub(ctx context.Context, server string) error {
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", "systemd-resolved.service").Output()
+	if err != nil {
+		return fmt.Errorf("read systemd-resolved MainPID: %w", err)
+	}
+	pid := strings.TrimSpace(string(out))
+	n, err := strconv.Atoi(pid)
+	if err != nil || n <= 0 {
+		return fmt.Errorf("systemd-resolved has no running main process")
+	}
+	sockets, err := exec.CommandContext(ctx, "ss", "-H", "-luntp", "sport", "=", ":53").Output()
+	if err != nil {
+		return fmt.Errorf("inspect DNS listeners with ss (iproute2): %w", err)
+	}
+	if !resolvedOwnsStub(string(sockets), server, pid) {
+		return fmt.Errorf("systemd-resolved does not own both UDP and TCP listeners on %s", net.JoinHostPort(server, "53"))
+	}
+	return nil
+}
+
+func verifyDNSResolution(resolvPath string) error {
+	return verifyResolvServers(resolvPath, queryDNSSocket)
+}
+
+func verifyResolvServers(resolvPath string, query func(context.Context, string) error) error {
+	config, err := os.ReadFile(resolvPath)
+	if err != nil {
+		return fmt.Errorf("read DNS servers from %s: %w", resolvPath, err)
+	}
+	servers := parseResolvConfServers(string(config))
+	if len(servers) == 0 {
+		return fmt.Errorf("no valid nameserver in %s", resolvPath)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsVerificationTimeout)
+	defer cancel()
+
+	for _, server := range servers {
+		if server == "127.0.0.53" || server == "127.0.0.54" {
+			if err := verifyResolvedStub(ctx, server); err != nil {
+				return err
+			}
+		}
+	}
+
+	var failures []error
+	for i, server := range servers {
+		deadline, _ := ctx.Deadline()
+		timeout := time.Until(deadline) / time.Duration(len(servers)-i)
+		attempt, done := context.WithTimeout(ctx, timeout)
+		endpoint := net.JoinHostPort(server, "53")
+		err := query(attempt, endpoint)
+		done()
+		if err == nil {
 			return nil
 		}
-		lastErr = fmt.Errorf("DNS lookup %s failed: %w", host, lookupErr)
+		failures = append(failures, fmt.Errorf("DNS query to %s: %w", endpoint, err))
+	}
+	return errors.Join(failures...)
+}
+
+func queryDNSSocket(ctx context.Context, endpoint string) error {
+	var dialer net.Dialer
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, endpoint)
+		},
+	}
+	// NS lookups go to DNS even if a probe name appears in /etc/hosts.
+	var lastErr error
+	for _, host := range []string{"cloudflare.com.", "google.com."} {
+		records, err := resolver.LookupNS(ctx, host)
+		if err == nil && len(records) > 0 {
+			return nil
+		}
+		if err == nil {
+			err = fmt.Errorf("empty NS response for %s", host)
+		}
+		lastErr = err
 	}
 	return lastErr
 }
@@ -1567,7 +1632,7 @@ func rollbackSystemdResolved(wasActive, wasEnabled, enabledChanged, startAttempt
 	return errors.Join(errs...)
 }
 
-func configureDNSWithState(dnsConfPath, resolvPath, mode string, snap resolvSnapshot, wasActive, wasEnabled, installed bool, resolveTarget func() (string, error)) error {
+func configureDNSWithState(dnsConfPath, resolvPath, mode string, snap resolvSnapshot, wasActive, wasEnabled, installed bool, resolveTarget func() (string, error), verify func(string) error) error {
 	resolvChanged := false
 	enabledChanged := false
 	startAttempted := installed
@@ -1614,27 +1679,21 @@ func configureDNSWithState(dnsConfPath, resolvPath, mode string, snap resolvSnap
 		return errors.Join(curErr, rollback())
 	}
 	if cur.kind != "symlink" || cur.link != targetResolv {
-		if cur.kind == "regular" {
-			_ = exec.Command("chattr", "-i", resolvPath).Run()
-		}
-		tmpLink := resolvPath + ".fast-vps-tmp"
-		_ = os.Remove(tmpLink)
-		if err := os.Symlink(targetResolv, tmpLink); err != nil {
-			return errors.Join(fmt.Errorf("create temp symlink for %s: %w", resolvPath, err), rollback())
-		}
-		if err := os.Rename(tmpLink, resolvPath); err != nil {
-			_ = os.Remove(tmpLink)
+		if err := replaceResolvSymlink(targetResolv, resolvPath); err != nil {
+			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+				err = fmt.Errorf("%s is protected against replacement (check immutable flag and permissions): %w", resolvPath, err)
+			}
 			return errors.Join(fmt.Errorf("update %s symlink: %w", resolvPath, err), rollback())
 		}
 		resolvChanged = true
 	}
-	if err := verifyDNSResolution(); err != nil {
+	if err := verify(resolvPath); err != nil {
 		return errors.Join(err, rollback())
 	}
 	return nil
 }
 
-func installAndConfigureDNS(dnsConfPath, resolvPath, mode string, unitInstalled bool, install func() error, resolveTarget func() (string, error)) error {
+func installAndConfigureDNS(dnsConfPath, resolvPath, mode string, unitInstalled bool, install func() error, resolveTarget func() (string, error), verify func(string) error) error {
 	snap, err := snapshotResolvConf(resolvPath)
 	if err != nil {
 		return err
@@ -1648,7 +1707,7 @@ func installAndConfigureDNS(dnsConfPath, resolvPath, mode string, unitInstalled 
 		if err != nil {
 			return err
 		}
-		return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, wasActive, wasEnabled, false, resolveTarget)
+		return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, wasActive, wasEnabled, false, resolveTarget, verify)
 	}
 	if err := install(); err != nil {
 		errs := []error{fmt.Errorf("install systemd-resolved: %w", err), restoreResolvIfChanged(snap)}
@@ -1659,10 +1718,17 @@ func installAndConfigureDNS(dnsConfPath, resolvPath, mode string, unitInstalled 
 		}
 		return errors.Join(errs...)
 	}
-	return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, false, false, true, resolveTarget)
+	return configureDNSWithState(dnsConfPath, resolvPath, mode, snap, false, false, true, resolveTarget, verify)
 }
 
 func setupDNS(mode string) {
+	if _, err := exec.LookPath("ss"); err != nil {
+		if err := aptInstall("iproute2"); err != nil {
+			failStep()
+			log.Printf("⚠️ Failed to install iproute2 for DNS listener verification: %v\n", err)
+			return
+		}
+	}
 	if !backupResolvConf() {
 		return
 	}
@@ -1685,7 +1751,7 @@ func setupDNS(mode string) {
 		}
 		return targetResolv, nil
 	}
-	if err := installAndConfigureDNS("/etc/systemd/resolved.conf.d/dns.conf", "/etc/resolv.conf", mode, unitInstalled, install, resolveTarget); err != nil {
+	if err := installAndConfigureDNS("/etc/systemd/resolved.conf.d/dns.conf", "/etc/resolv.conf", mode, unitInstalled, install, resolveTarget, verifyDNSResolution); err != nil {
 		failStep()
 		log.Printf("⚠️ Failed to configure DNS: %v\n", err)
 	}

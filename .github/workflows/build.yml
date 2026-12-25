@@ -230,7 +230,7 @@ jobs:
           setup_pid=$!
           exec 3> "$RUNNER_TEMP/setup-input"
           printf '2\n1,2\n2222\n%s\n' "$TEST_KEY" >&3
-          awk '{print "[127.0.0.1]:22", $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$RUNNER_TEMP/known_hosts_old"
+          awk '{print "127.0.0.1", $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$RUNNER_TEMP/known_hosts_old"
           authenticated=false
           for attempt in $(seq 1 30); do
             if ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=2 \

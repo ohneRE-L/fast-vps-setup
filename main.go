@@ -441,6 +441,9 @@ func main() {
 			failStep()
 			log.Printf("SSH key login was not confirmed; SSH settings were not changed: %v", err)
 			sshChangeFailed = changeSSHPortChoice
+			if changeSSHPortChoice {
+				sshPort = initialSSHPort
+			}
 			setupSSHKeyChoice = false
 			changeSSHPortChoice = false
 		}

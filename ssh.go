@@ -363,6 +363,55 @@ func writeManagedSSHConfig(rb *fileRollback, path, body string) error {
 	return rb.WriteFile(path, []byte(sshManagedMarker+body), 0644)
 }
 
+// Old releases wrote this exact, narrowly defined socket override without a marker.
+// Extra directives or noncanonical addresses are never adopted.
+func isLegacySSHSocketConfig(data string) bool {
+	const header = "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\n"
+	if !strings.HasPrefix(data, header) || !strings.HasSuffix(data, "\n") {
+		return false
+	}
+	lines := strings.Split(strings.TrimSuffix(strings.TrimPrefix(data, header), "\n"), "\n")
+	if len(lines) == 0 {
+		return false
+	}
+	previous := ""
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "ListenStream=") {
+			return false
+		}
+		address := strings.TrimPrefix(line, "ListenStream=")
+		base, zone, hasZone := strings.Cut(address, "%%")
+		host, port, err := net.SplitHostPort(base)
+		if hasZone {
+			host += "%" + zone
+		}
+		ip, ipErr := netip.ParseAddr(host)
+		if err != nil || ipErr != nil || !isValidPort(port) || (hasZone && ip.Zone() == "") || (previous != "" && host <= previous) {
+			return false
+		}
+		canonical := net.JoinHostPort(ip.String(), port)
+		if ip.Zone() != "" {
+			canonical = net.JoinHostPort(ip.WithZone("").String(), port) + "%%" + ip.Zone()
+		}
+		if canonical != address {
+			return false
+		}
+		previous = host
+	}
+	return true
+}
+
+func writeManagedSSHSocketConfig(rb *fileRollback, path, body string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && !strings.HasPrefix(string(data), sshManagedMarker) && !isLegacySSHSocketConfig(string(data)) {
+		return fmt.Errorf("refusing to overwrite unmanaged SSH socket config %s", path)
+	}
+	return rb.WriteFile(path, []byte(sshManagedMarker+body), 0644)
+}
+
 func applySSHPort(port, prevPort, key string) error {
 	var keyEdits []func(bool) error
 	committed := false
@@ -517,7 +566,7 @@ func applySSHPort(port, prevPort, key string) error {
 			return err
 		}
 		// Override earlier ListenStream directives without deleting administrator drop-ins.
-		if err := writeManagedSSHConfig(&rb, dir+"/zz-fast-vps-port.conf", socketConfig); err != nil {
+		if err := writeManagedSSHSocketConfig(&rb, dir+"/zz-fast-vps-port.conf", socketConfig); err != nil {
 			rollback(false)
 			return err
 		}

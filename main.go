@@ -212,6 +212,16 @@ func acquireInstanceLock() (func(), error) {
 	}, nil
 }
 
+func sshKeyConfirmationPrompt(username, port string) string {
+	if username == "" {
+		username = "root"
+	}
+	if !isValidPort(port) {
+		port = "CURRENT_PORT"
+	}
+	return fmt.Sprintf("\nПроверьте вход из второго терминала и оставьте текущую сессию открытой. Пользователь / Login: %q\nЗамените LOGIN, SERVER_ADDRESS и PRIVATE_KEY_PATH своими значениями / Replace these placeholders:\nssh -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -i PRIVATE_KEY_PATH -p %s -l LOGIN SERVER_ADDRESS\nИспользуйте приватный ключ, соответствующий введённому публичному ключу. Введите yes только после успешного входа / Enter yes only after this key succeeds: ", username, port)
+}
+
 func main() {
 	if _, err := os.Stat("/etc/debian_version"); os.IsNotExist(err) {
 		log.Fatalf("❌ Error: This script is only intended for Debian / Ubuntu! / Ошибка: Этот скрипт предназначен только для Debian / Ubuntu!")
@@ -431,7 +441,7 @@ func main() {
 		_, err := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, &stagedKeyEdits, false, true)
 		confirmed := false
 		if err == nil {
-			fmt.Print("\nПроверьте вход с этим ключом во втором терминале, оставив текущую сессию открытой. Введите yes после успешного входа / Test this key in a second terminal and enter yes after successful login: ")
+			fmt.Print(sshKeyConfirmationPrompt(strings.TrimSpace(os.Getenv("SUDO_USER")), initialSSHPort))
 			answer, readErr := readLine(reader)
 			confirmed = readErr == nil && strings.EqualFold(strings.TrimSpace(answer), "yes")
 		}

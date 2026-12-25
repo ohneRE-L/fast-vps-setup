@@ -74,6 +74,60 @@ func TestManagedSSHConfigPreservesUnownedFiles(t *testing.T) {
 	}
 }
 
+func TestLegacySSHSocketConfigMigration(t *testing.T) {
+	valid := "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=127.0.0.1:22\nListenStream=[::1]:22\n"
+	for _, tc := range []struct {
+		name, input string
+		valid       bool
+	}{
+		{"legacy", valid, true},
+		{"legacy scoped IPv6", "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=[fe80::1]:22%%eth0\n", true},
+		{"extra directive", valid + "Accept=yes\n", false},
+		{"malformed port", strings.Replace(valid, ":22", ":0", 1), false},
+		{"missing listener", "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "zz-fast-vps-port.conf")
+			if err := os.WriteFile(path, []byte(tc.input), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var rb fileRollback
+			err := writeManagedSSHSocketConfig(&rb, path, "[Socket]\nListenStream=\n")
+			if (err == nil) != tc.valid {
+				t.Fatalf("migration error: %v", err)
+			}
+			data, _ := os.ReadFile(path)
+			if !tc.valid && string(data) != tc.input {
+				t.Fatal("unmanaged file changed")
+			}
+			if tc.valid {
+				if !strings.HasPrefix(string(data), sshManagedMarker) {
+					t.Fatal("marker missing")
+				}
+				if err := rb.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+				data, _ = os.ReadFile(path)
+				if string(data) != tc.input {
+					t.Fatal("rollback lost legacy configuration")
+				}
+			}
+		})
+	}
+}
+
+func TestSSHKeyConfirmationPrompt(t *testing.T) {
+	prompt := sshKeyConfirmationPrompt("admin", "2222")
+	for _, want := range []string{"admin", "2222", "IdentitiesOnly=yes", "PreferredAuthentications=publickey", "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "PRIVATE_KEY_PATH", "SERVER_ADDRESS"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q", want)
+		}
+	}
+	if !strings.Contains(sshKeyConfirmationPrompt("", ""), "CURRENT_PORT") {
+		t.Fatal("unknown port not indicated")
+	}
+}
+
 func TestSnapshotSSHUnitRejectsUnknownState(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
@@ -83,6 +137,111 @@ func TestSnapshotSSHUnitRejectsUnknownState(t *testing.T) {
 	}
 	if _, err := snapshotSSHUnit("ssh.socket"); err == nil {
 		t.Fatal("unknown active state accepted")
+	}
+}
+
+func TestDisableSSHSocketRestoresStateOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, failure, socketEnabled, serviceEnabled string
+		serviceActive                                bool
+	}{
+		{"disable partially fails", "disable-now", "enabled", "disabled", false},
+		{"reload fails with runtime socket", "reload", "enabled-runtime", "disabled", false},
+		{"reload fails with active service", "reload", "enabled", "enabled", true},
+		{"reload fails with runtime service", "reload", "enabled-runtime", "enabled-runtime", true},
+		{"service restart fails", "restart", "enabled-runtime", "disabled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("STATE_DIR", dir)
+			t.Setenv("FAILURE", tc.failure)
+			for name, value := range map[string]string{"socket-active": "active", "socket-enabled": tc.socketEnabled, "service-active": "inactive", "service-enabled": tc.serviceEnabled} {
+				if tc.serviceActive && name == "service-active" {
+					value = "active"
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(value+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			go func() {
+				for {
+					c, e := listener.Accept()
+					if e != nil {
+						return
+					}
+					_, _ = c.Write([]byte("SSH-2.0-test\r\n"))
+					_ = c.Close()
+				}
+			}()
+			port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+			t.Setenv("TEST_PORT", port)
+			t.Setenv("SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 "+port)
+			script := `#!/bin/sh
+echo "$*" >> "$STATE_DIR/trace"
+case "$1" in
+ show) echo loaded ;;
+ is-active)
+   if [ "$2" = ssh.socket ]; then file=socket-active; else file=service-active; fi
+   IFS= read -r state < "$STATE_DIR/$file"; echo "$state"; if [ "$state" != active ]; then exit 3; fi ;;
+ is-enabled)
+   if [ "$2" = ssh.socket ]; then file=socket-enabled; else file=service-enabled; fi
+   IFS= read -r state < "$STATE_DIR/$file"; echo "$state"; [ "$state" != disabled ] ;;
+ enable)
+   if [ "$2" = --runtime ]; then unit="$3"; state=enabled-runtime; else unit="$2"; state=enabled; fi
+   if [ "$unit" = ssh.socket ]; then file=socket-enabled; else file=service-enabled; fi
+   echo "$state" > "$STATE_DIR/$file" ;;
+ disable)
+   if [ "$2" = --now ]; then
+     echo disabled > "$STATE_DIR/socket-enabled"; echo inactive > "$STATE_DIR/socket-active"
+     if [ "$FAILURE" = disable-now ]; then echo 1 > "$STATE_DIR/injected"; exit 1; fi
+   elif [ "$2" = ssh.socket ]; then echo disabled > "$STATE_DIR/socket-enabled"
+   else echo disabled > "$STATE_DIR/service-enabled"; fi ;;
+ daemon-reload)
+   if [ "$FAILURE" = reload ] && [ ! -e "$STATE_DIR/failed" ]; then echo 1 > "$STATE_DIR/failed"; echo 1 > "$STATE_DIR/injected"; exit 1; fi ;;
+ stop) echo inactive > "$STATE_DIR/service-active" ;;
+ restart)
+   if [ "$2" = ssh.socket ]; then echo active > "$STATE_DIR/socket-active"
+   elif [ "$FAILURE" = restart ]; then echo 1 > "$STATE_DIR/injected"; exit 1
+   else echo active > "$STATE_DIR/service-active"; fi ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "sshd"), []byte("#!/bin/sh\necho \"listenaddress 127.0.0.1:$TEST_PORT\"\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			oldResults := results
+			results = []stepResult{{label: "socket"}}
+			defer func() { results = oldResults }()
+			disableSSHSocket(port)
+			if results[0].status != stepFailed {
+				t.Fatalf("status = %v", results[0].status)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "injected")); err != nil {
+				t.Fatalf("failure was not reached: %v", err)
+			}
+			trace, err := os.ReadFile(filepath.Join(dir, "trace"))
+			if err != nil || !strings.Contains(string(trace), "restart ssh.socket\n") {
+				t.Fatalf("socket was not restarted: %s (%v)", trace, err)
+			}
+			for name, want := range map[string]string{"socket-active": "active", "socket-enabled": tc.socketEnabled, "service-active": "inactive", "service-enabled": tc.serviceEnabled} {
+				if tc.serviceActive && name == "service-active" {
+					want = "active"
+				}
+				got, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || strings.TrimSpace(string(got)) != want {
+					trace, _ := os.ReadFile(filepath.Join(dir, "trace"))
+					t.Errorf("%s = %q, want %q (err %v); trace:\n%s", name, got, want, err, trace)
+				}
+			}
+		})
 	}
 }
 

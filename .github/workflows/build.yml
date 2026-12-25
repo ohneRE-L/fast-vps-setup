@@ -222,6 +222,10 @@ jobs:
               sudo systemctl restart ssh.socket
             fi
             sudo systemctl show -p Listen --value ssh.socket | grep -Fx '127.0.0.1:22 (Stream)'
+            # Previous versions generated this unmarked override. The next
+            # port change must migrate it while preserving the listener.
+            printf '[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=127.0.0.1:22\n' |
+              sudo tee /etc/systemd/system/ssh.socket.d/zz-fast-vps-port.conf
           fi
 
           # Simulate the original connection on port 22, then test the new port.
@@ -252,6 +256,7 @@ jobs:
           wait "$setup_pid"
           if sudo test -f /etc/systemd/system/ssh.socket.d/90-test-loopback.conf; then
             sudo systemctl show -p Listen --value ssh.socket | grep -Fx '127.0.0.1:2222 (Stream)'
+            sudo grep -Fx '# Managed by fast-vps-setup' /etc/systemd/system/ssh.socket.d/zz-fast-vps-port.conf
           fi
 
           # Authenticate as the actual sudo user with the newly installed key.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -759,6 +760,23 @@ func TestHasAuthorizedKey(t *testing.T) {
 				t.Fatalf("hasAuthorizedKey() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAuthorizedKeyStateRestricted(t *testing.T) {
+	key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "laptop", encodeSSHWireFields(make([]byte, 32)))
+	other := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "other", encodeSSHWireFields(bytes.Repeat([]byte{1}, 32)))
+	for _, option := range []string{`restrict`, `from="192.0.2.1"`, `command="echo hello world"`, `command="echo \"hello\" world",restrict`} {
+		t.Run(option, func(t *testing.T) {
+			found, restricted := authorizedKeyState(other+"\n"+option+" "+key+"\n"+key, key)
+			if !found || !restricted {
+				t.Fatalf("got found=%v restricted=%v", found, restricted)
+			}
+		})
+	}
+	found, restricted := authorizedKeyState(other, key)
+	if found || restricted {
+		t.Fatalf("different key matched: %v %v", found, restricted)
 	}
 }
 

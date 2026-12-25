@@ -350,10 +350,38 @@ func finishSSHKeyEdits(edits *[]func(bool) error, commit bool) {
 	*edits = nil
 }
 
+const sshManagedMarker = "# Managed by fast-vps-setup\n"
+
+func writeManagedSSHConfig(rb *fileRollback, path, body string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && !strings.HasPrefix(string(data), sshManagedMarker) {
+		return fmt.Errorf("refusing to overwrite unmanaged SSH config %s", path)
+	}
+	return rb.WriteFile(path, []byte(sshManagedMarker+body), 0644)
+}
+
 func applySSHPort(port, prevPort, key string) error {
 	var keyEdits []func(bool) error
 	committed := false
 	defer func() { finishSSHKeyEdits(&keyEdits, committed) }()
+	// An automatic unrestricted allow could override a source-restricted policy.
+	// UFW rules are left untouched; require the administrator to configure the
+	// destination port explicitly before attempting a migration.
+	ufwCmd := exec.Command("ufw", "status")
+	ufwCmd.Env = append(os.Environ(), "LC_ALL=C")
+	status, ufwErr := ufwCmd.Output()
+	if ufwErr != nil && !errors.Is(ufwErr, exec.ErrNotFound) {
+		return fmt.Errorf("cannot check UFW status: %w", ufwErr)
+	}
+	if ufwErr == nil && !strings.Contains(string(status), "Status: active") && !strings.Contains(string(status), "Status: inactive") {
+		return fmt.Errorf("cannot determine UFW status")
+	}
+	if strings.Contains(string(status), "Status: active") && port != prevPort {
+		return fmt.Errorf("cannot safely migrate active UFW rules automatically; preserve the firewall policy and change the port manually")
+	}
 	// Compare original policies before making the intentional key changes.
 	if err := checkSSHPortAuthentication(prevPort, port); err != nil {
 		return fmt.Errorf("cannot confirm SSH authentication on port %s: %w", port, err)
@@ -361,8 +389,7 @@ func applySSHPort(port, prevPort, key string) error {
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
 	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
 
-	dropInPath := "/etc/ssh/sshd_config.d/00-port.conf"
-	legacyDropInPath := "/etc/ssh/sshd_config.d/99-port.conf"
+	dropInPath := "/etc/ssh/sshd_config.d/00-fast-vps-port.conf"
 
 	var rb fileRollback
 
@@ -370,13 +397,9 @@ func applySSHPort(port, prevPort, key string) error {
 		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
 			return fmt.Errorf("failed to create /etc/ssh/sshd_config.d: %w", err)
 		}
-		if err := rb.WriteFile(dropInPath, []byte("Port "+port+"\n"), 0644); err != nil {
+		if err := writeManagedSSHConfig(&rb, dropInPath, "Port "+port+"\n"); err != nil {
 			restoreSSHFiles(&rb)
 			return fmt.Errorf("failed to write %s: %w", dropInPath, err)
-		}
-		if err := rb.Remove(legacyDropInPath); err != nil {
-			restoreSSHFiles(&rb)
-			return fmt.Errorf("failed to remove %s: %w", legacyDropInPath, err)
 		}
 
 		if mainCfgErr == nil {
@@ -403,14 +426,6 @@ func applySSHPort(port, prevPort, key string) error {
 			}
 		}
 	} else {
-		if err := rb.Remove(dropInPath); err != nil {
-			restoreSSHFiles(&rb)
-			return fmt.Errorf("failed to remove %s: %w", dropInPath, err)
-		}
-		if err := rb.Remove(legacyDropInPath); err != nil {
-			restoreSSHFiles(&rb)
-			return fmt.Errorf("failed to remove %s: %w", legacyDropInPath, err)
-		}
 		cfgStr := string(prevMainCfg)
 		newCfg := updateSSHDConfigPort(cfgStr, port)
 		if newCfg != cfgStr {
@@ -450,28 +465,10 @@ func applySSHPort(port, prevPort, key string) error {
 	}
 
 	if key != "" {
-		if _, err := prepareSSHKey(key, port, &rb, &keyEdits, true); err != nil {
+		if _, err := prepareSSHKey(key, port, &rb, &keyEdits, true, false); err != nil {
 			restoreSSHFiles(&rb)
 			return err
 		}
-	}
-
-	ufwActive := false
-	ufwRuleAdded := false
-	ufwCmd := exec.Command("ufw", "status")
-	ufwCmd.Env = append(os.Environ(), "LC_ALL=C")
-	status, err := ufwCmd.Output()
-	if err != nil && !errors.Is(err, exec.ErrNotFound) {
-		restoreSSHFiles(&rb)
-		return fmt.Errorf("cannot check UFW status: %w", err)
-	}
-	if strings.Contains(string(status), "Status: active") {
-		ufwActive = true
-		if err := allowSSHPort(port); err != nil {
-			restoreSSHFiles(&rb)
-			return err
-		}
-		ufwRuleAdded = !ufwHasAllowPortTCP(string(status), port)
 	}
 
 	activeUnit := ""
@@ -512,9 +509,6 @@ func applySSHPort(port, prevPort, key string) error {
 				}
 			}
 		}
-		if restored && ufwRuleAdded {
-			_ = run("ufw", "delete", "allow", port+"/tcp")
-		}
 	}
 	if socket {
 		const dir = "/etc/systemd/system/ssh.socket.d"
@@ -523,7 +517,7 @@ func applySSHPort(port, prevPort, key string) error {
 			return err
 		}
 		// Override earlier ListenStream directives without deleting administrator drop-ins.
-		if err := rb.WriteFile(dir+"/zz-fast-vps-port.conf", []byte(socketConfig), 0644); err != nil {
+		if err := writeManagedSSHConfig(&rb, dir+"/zz-fast-vps-port.conf", socketConfig); err != nil {
 			rollback(false)
 			return err
 		}
@@ -553,9 +547,6 @@ func applySSHPort(port, prevPort, key string) error {
 		return err
 	}
 
-	if ufwActive && prevPort != "" && prevPort != port {
-		deleteUFWSSHPort(prevPort)
-	}
 	committed = true
 	return nil
 }
@@ -629,7 +620,11 @@ func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func
 			_ = f.Close()
 		}
 	}()
-	if !hasAuthorizedKey(string(authKeys), key) {
+	found, restricted := authorizedKeyState(string(authKeys), key)
+	if restricted {
+		return fmt.Errorf("key already exists with restrictions in %s; refusing to add an unrestricted copy", authPath)
+	}
+	if !found {
 		prefix := ""
 		if len(authKeys) > 0 && !strings.HasSuffix(string(authKeys), "\n") {
 			prefix = "\n"
@@ -692,7 +687,7 @@ func checkSSHHome(home, uid string) error {
 	return nil
 }
 
-func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error, requireContext bool) (bool, error) {
+func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error, requireContext, installOnly bool) (bool, error) {
 	key = strings.TrimSpace(key)
 	if !isValidSSHPublicKey(key) {
 		return false, fmt.Errorf("%s", T.InvalidSSHKey)
@@ -741,6 +736,9 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 		}
 		return true, nil
 	}
+	if installOnly {
+		return install()
+	}
 
 	spec, err := sshConnectionSpec(checkUser, port, os.Getenv("SSH_CONNECTION"))
 	if !isValidPort(port) {
@@ -761,19 +759,15 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
 	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
 
-	dropinPath := "/etc/ssh/sshd_config.d/00-disable-passwords.conf"
-	legacyDropinPath := "/etc/ssh/sshd_config.d/99-disable-passwords.conf"
+	dropinPath := "/etc/ssh/sshd_config.d/00-fast-vps-auth.conf"
 
 	if useDropIn {
 		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
 			return false, fmt.Errorf("Failed to create /etc/ssh/sshd_config.d: %v", err)
 		}
 		dropinCfg := "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-		if err := rb.WriteFile(dropinPath, []byte(dropinCfg), 0644); err != nil {
+		if err := writeManagedSSHConfig(rb, dropinPath, dropinCfg); err != nil {
 			return false, fmt.Errorf("Failed to write %s: %v", dropinPath, err)
-		}
-		if err := rb.Remove(legacyDropinPath); err != nil {
-			return false, fmt.Errorf("Failed to remove %s: %v", legacyDropinPath, err)
 		}
 		if dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
 			for _, p := range dropIns {
@@ -788,13 +782,6 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 					}
 				}
 			}
-		}
-	} else {
-		if err := rb.Remove(dropinPath); err != nil {
-			return false, fmt.Errorf("Failed to remove %s: %v", dropinPath, err)
-		}
-		if err := rb.Remove(legacyDropinPath); err != nil {
-			return false, fmt.Errorf("Failed to remove %s: %v", legacyDropinPath, err)
 		}
 	}
 
@@ -818,7 +805,7 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 		log.Printf("⚠️ sshd -t rejected KbdInteractiveAuthentication, retrying with ChallengeResponseAuthentication...\n")
 		if useDropIn {
 			dropinCfgFallback := "PubkeyAuthentication yes\nPasswordAuthentication no\nChallengeResponseAuthentication no\n"
-			if err := rb.WriteFile(dropinPath, []byte(dropinCfgFallback), 0644); err != nil {
+			if err := writeManagedSSHConfig(rb, dropinPath, dropinCfgFallback); err != nil {
 				return false, fmt.Errorf("Failed to rewrite %s: %v", dropinPath, err)
 			}
 		}
@@ -862,7 +849,7 @@ func setupSSHKey(key, port string) {
 	var edits []func(bool) error
 	committed := false
 	defer func() { finishSSHKeyEdits(&edits, committed) }()
-	configured, err := prepareSSHKey(key, port, &rb, &edits, false)
+	configured, err := prepareSSHKey(key, port, &rb, &edits, false, false)
 	if err != nil {
 		failStep()
 		restoreSSHFiles(&rb)
@@ -920,50 +907,133 @@ func setupSSHKey(key, port string) {
 	committed = true
 }
 
+type sshUnitSnapshot struct {
+	name, enabled string
+	active        bool
+}
+
+func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
+	s := sshUnitSnapshot{name: name}
+	var err error
+	s.active, err = isServiceActive(name)
+	if err != nil {
+		return s, err
+	}
+	out, cmdErr := exec.Command("systemctl", "is-enabled", name).Output()
+	code := 0
+	var exitErr *exec.ExitError
+	if errors.As(cmdErr, &exitErr) {
+		code = exitErr.ExitCode()
+	}
+	if _, err = parseServiceEnabledState(string(out), "", code, cmdErr); err != nil {
+		return s, err
+	}
+	s.enabled = strings.TrimSpace(string(out))
+	switch s.enabled {
+	case "enabled", "enabled-runtime", "disabled", "static", "indirect", "alias", "generated":
+	default:
+		return s, fmt.Errorf("unsupported enabled state for %s: %q", name, s.enabled)
+	}
+	return s, nil
+}
+
+func restoreSSHUnitEnablement(s sshUnitSnapshot) error {
+	switch s.enabled {
+	case "enabled":
+		return run("systemctl", "enable", s.name)
+	case "enabled-runtime":
+		if err := run("systemctl", "disable", s.name); err != nil {
+			return err
+		}
+		return run("systemctl", "enable", "--runtime", s.name)
+	case "disabled":
+		return run("systemctl", "disable", s.name)
+	default:
+		return nil
+	}
+}
+
 func disableSSHSocket(preservedPort string) {
-	socketExists := exec.Command("systemctl", "cat", "ssh.socket").Run() == nil
-	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
-	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
-	wasActive := strings.TrimSpace(string(outActive)) == "active"
-	enState := strings.TrimSpace(string(outEnabled))
-	wasEnabled := enState == "enabled" || enState == "enabled-runtime"
-	sshWasActive, _ := isServiceActive("ssh")
-	sshdWasActive := false
-	if !sshWasActive {
-		sshdWasActive, _ = isServiceActive("sshd")
+	socketExists, err := isServiceInstalled("ssh.socket")
+	if err != nil {
+		failStep()
+		log.Printf("Cannot inspect ssh.socket: %v", err)
+		return
+	}
+	var socket sshUnitSnapshot
+	if socketExists {
+		socket, err = snapshotSSHUnit("ssh.socket")
+		if err != nil {
+			failStep()
+			log.Printf("Cannot inspect ssh.socket state: %v", err)
+			return
+		}
+	}
+	serviceName := ""
+	for _, name := range []string{"ssh", "sshd"} {
+		installed, e := isServiceInstalled(name)
+		if e != nil {
+			failStep()
+			log.Printf("Cannot inspect %s: %v", name, e)
+			return
+		}
+		if installed {
+			serviceName = name
+			break
+		}
+	}
+	if serviceName == "" {
+		failStep()
+		log.Print("SSH service not found")
+		return
+	}
+	service, err := snapshotSSHUnit(serviceName)
+	if err != nil {
+		failStep()
+		log.Printf("Cannot inspect SSH service state: %v", err)
+		return
 	}
 
 	// Keep socket drop-ins intact for a future re-enable or a rollback.
 	rollbackSocket := func() {
-		_ = run("systemctl", "daemon-reload")
-		if wasEnabled {
-			_ = run("systemctl", "enable", "ssh.socket")
+		if err := run("systemctl", "daemon-reload"); err != nil {
+			log.Printf("SSH rollback daemon-reload failed: %v", err)
 		}
-		if wasActive {
-			if err := exec.Command("systemctl", "restart", "ssh.socket").Run(); err != nil {
-				_ = exec.Command("systemctl", "stop", "ssh").Run()
-				_ = exec.Command("systemctl", "stop", "sshd").Run()
-				_ = run("systemctl", "restart", "ssh.socket")
+		if !service.active {
+			if err := run("systemctl", "stop", service.name); err != nil {
+				log.Printf("SSH service stop during rollback failed: %v", err)
 			}
-			sshNowActive, _ := isServiceActive("ssh")
-			sshdNowActive, _ := isServiceActive("sshd")
-			if sshWasActive || sshNowActive {
-				_ = run("systemctl", "restart", "ssh")
-			} else if sshdWasActive || sshdNowActive {
-				_ = run("systemctl", "restart", "sshd")
+		}
+		if err := restoreSSHUnitEnablement(service); err != nil {
+			log.Printf("SSH service enablement rollback failed: %v", err)
+		}
+		if socketExists {
+			if err := restoreSSHUnitEnablement(socket); err != nil {
+				log.Printf("SSH socket enablement rollback failed: %v", err)
 			}
+			if socket.active {
+				if err := run("systemctl", "restart", "ssh.socket"); err != nil {
+					log.Printf("SSH socket rollback failed: %v", err)
+				}
+			}
+		}
+		if service.active {
+			if err := run("systemctl", "restart", service.name); err != nil {
+				log.Printf("SSH service rollback failed: %v", err)
+			}
+		}
+		if err := verifySSHPort(preservedPort); err != nil {
+			log.Printf("SSH rollback verification failed: %v", err)
 		}
 	}
 
-	if err := exec.Command("systemctl", "enable", "sshd").Run(); err != nil {
-		if err2 := run("systemctl", "enable", "ssh"); err2 != nil {
-			failStep()
-			rollbackSocket()
-			return
-		}
+	if err := run("systemctl", "enable", serviceName); err != nil {
+		failStep()
+		rollbackSocket()
+		return
 	}
 	// Disable ssh.socket AFTER enabling ssh/sshd because Ubuntu's ssh.service has [Install] Also=ssh.socket
-	if socketExists || wasActive || wasEnabled {
+	if socketExists {
 		if err := run("systemctl", "disable", "--now", "ssh.socket"); err != nil {
 			failStep()
 			rollbackSocket()
@@ -984,7 +1054,7 @@ func disableSSHSocket(preservedPort string) {
 		}
 		return
 	}
-	err := restartSSHDaemon()
+	err = restartSSHDaemon()
 	if err == nil {
 		err = verifySSHPort(preservedPort)
 	}

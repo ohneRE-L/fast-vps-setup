@@ -69,6 +69,17 @@ jobs:
           TEST_KEY=$(cat /tmp/test_key.pub)
           REJECTED_KEY=$(cat "$RUNNER_TEMP/rejected_key.pub")
 
+          # A rejected confirmation must leave authentication and keys unchanged.
+          rc=0
+          printf '2\n2\n%s\nno\n' "$REJECTED_KEY" |
+            sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server || rc=$?
+          test "$rc" -ne 0
+          sudo sshd -T | grep -Fx 'passwordauthentication yes'
+          if sudo grep -qF "$REJECTED_KEY" /root/.ssh/authorized_keys ~/.ssh/authorized_keys 2>/dev/null; then
+            echo 'Unconfirmed key was retained' >&2
+            exit 1
+          fi
+
           # A fixed ListenAddress must prevent a conflicting change before any restart.
           echo 'ListenAddress 0.0.0.0:22' | sudo tee /etc/ssh/sshd_config.d/01-test-bind.conf
           rc=0
@@ -80,7 +91,7 @@ jobs:
           # A stale session port must not hide a restriction on the active listener.
           rc=0
           printf '\nMatch LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config.d/01-test-session-port.conf
-          printf '2\n2\n%s\n' "$REJECTED_KEY" |
+          printf '2\n2\n%s\nyes\n' "$REJECTED_KEY" |
             sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 2200" ./setup_server > "$RUNNER_TEMP/session-port.log" || rc=$?
           test "$rc" = 1
           grep -Fx '📡 SSH Port: 22' "$RUNNER_TEMP/session-port.log"
@@ -90,7 +101,7 @@ jobs:
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
           printf '\nMatch Address 192.0.2.40 LocalPort 22\n    PubkeyAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config
           rc=0
-          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 22" ./setup_server || rc=$?
+          printf "2\n2\n%s\nyes\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="192.0.2.40 41000 127.0.0.1 22" ./setup_server || rc=$?
           test "$rc" = 1
           sudo sshd -T -C "user=$(id -un),host=192.0.2.40,addr=192.0.2.40,laddr=127.0.0.1,lport=22" | grep -Fx 'passwordauthentication yes'
           sudo mv "$RUNNER_TEMP/sshd_config.bak" /etc/ssh/sshd_config
@@ -98,7 +109,7 @@ jobs:
           # A valid Ed25519 key must not disable passwords under an ECDSA-only policy.
           echo 'PubkeyAcceptedAlgorithms ecdsa-sha2-nistp256' | sudo tee /etc/ssh/sshd_config.d/01-test-key-policy.conf
           rc=0
-          printf "2\n2\n%s\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server || rc=$?
+          printf "2\n2\n%s\nyes\n" "$REJECTED_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server || rc=$?
           test "$rc" = 1
           sudo sshd -T | grep -Fx 'passwordauthentication yes'
           sudo rm /etc/ssh/sshd_config.d/01-test-key-policy.conf
@@ -109,7 +120,7 @@ jobs:
             sudo tee -a /etc/ssh/sshd_config
           for selection in 1 1,2; do
             rc=0
-            printf '2\n%s\n2222\n%s\n' "$selection" "$REJECTED_KEY" |
+            printf '2\n%s\n2222\n%s\nyes\n' "$selection" "$REJECTED_KEY" |
               sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/port-rollback.log" 2>&1 || rc=$?
             cat "$RUNNER_TEMP/port-rollback.log"
             test "$rc" = 1
@@ -128,7 +139,7 @@ jobs:
           sudo cp /etc/ssh/sshd_config "$RUNNER_TEMP/sshd_config.bak"
           printf '\nMatch LocalPort 2222\n    ForceCommand internal-sftp\n' | sudo tee -a /etc/ssh/sshd_config
           rc=0
-          printf '2\n1,2\n2222\n%s\n' "$REJECTED_KEY" |
+          printf '2\n1,2\n2222\n%s\nyes\n' "$REJECTED_KEY" |
             sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/force-command.log" 2>&1 || rc=$?
           test "$rc" = 1
           grep -F 'forcecommand differs' "$RUNNER_TEMP/force-command.log"
@@ -140,7 +151,7 @@ jobs:
             printf '\nMatch LocalPort 2222\n    %s\n' "$policy" | sudo tee "$test_config"
             for selection in 1 1,2; do
               rc=0
-              printf '2\n%s\n2222\n%s\n' "$selection" "$REJECTED_KEY" |
+              printf '2\n%s\n2222\n%s\nyes\n' "$selection" "$REJECTED_KEY" |
                 sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/session-policy.log" 2>&1 || rc=$?
               cat "$RUNNER_TEMP/session-policy.log"
               test "$rc" = 1
@@ -165,7 +176,7 @@ jobs:
           printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/mock-bin/ufw"
           chmod +x "$RUNNER_TEMP/mock-bin/ufw"
           rc=0
-          printf '2\n1,2\n2222\n%s\n' "$REJECTED_KEY" |
+          printf '2\n1,2\n2222\n%s\nyes\n' "$REJECTED_KEY" |
             sudo env PATH="$RUNNER_TEMP/mock-bin:$PATH" SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/ufw-rollback.log" 2>&1 || rc=$?
           cat "$RUNNER_TEMP/ufw-rollback.log"
           test "$rc" = 1
@@ -188,7 +199,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
           rc=0
-          printf '2\n2\n%s\n' "$REJECTED_KEY" |
+          printf '2\n2\n%s\nyes\n' "$REJECTED_KEY" |
             sudo env PATH="$RUNNER_TEMP/mock-bin:$PATH" RESTART_MARKER="$RUNNER_TEMP/restart" SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server > "$RUNNER_TEMP/key-rollback.log" 2>&1 || rc=$?
           cat "$RUNNER_TEMP/key-rollback.log"
           test "$rc" = 1
@@ -214,7 +225,31 @@ jobs:
           fi
 
           # Simulate the original connection on port 22, then test the new port.
-          printf "2\n1,2\n2222\n%s\n" "$TEST_KEY" | sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server
+          mkfifo "$RUNNER_TEMP/setup-input"
+          sudo env SSH_CONNECTION="127.0.0.1 41000 127.0.0.1 22" ./setup_server < "$RUNNER_TEMP/setup-input" &
+          setup_pid=$!
+          exec 3> "$RUNNER_TEMP/setup-input"
+          printf '2\n1,2\n2222\n%s\n' "$TEST_KEY" >&3
+          awk '{print "[127.0.0.1]:22", $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$RUNNER_TEMP/known_hosts_old"
+          authenticated=false
+          for attempt in $(seq 1 30); do
+            if ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=2 \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts_old" \
+              -o HostKeyAlgorithms=ssh-ed25519 -o PreferredAuthentications=publickey \
+              -i /tmp/test_key -p 22 "$(id -un)@127.0.0.1" true; then
+              authenticated=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$authenticated" != true ]; then
+            printf 'no\n' >&3
+            wait "$setup_pid" || true
+            exit 1
+          fi
+          printf 'yes\n' >&3
+          exec 3>&-
+          wait "$setup_pid"
           if sudo test -f /etc/systemd/system/ssh.socket.d/90-test-loopback.conf; then
             sudo systemctl show -p Listen --value ssh.socket | grep -Fx '127.0.0.1:2222 (Stream)'
           fi

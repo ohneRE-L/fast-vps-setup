@@ -48,8 +48,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/
 <details>
 <summary>Component details</summary>
 
-1. **SSH port.** Accepts ports `1–65535` except the reserved `3`, `443`, `8443`, `9000`, `10443` and `40000`. Works with classic `sshd` / `ssh.service` and with `ssh.socket` on Ubuntu 22.04/24.04. If UFW is active, the new port is allowed first. The config is checked with `sshd -t` and `sshd -T`, including `ListenAddress`, and the SSH banner is checked on the new port. Any failure restores the previous config. An existing Fail2Ban `[sshd]` jail is moved to the new port.
-2. **SSH key.** Validates the key with `ssh-keygen` and installs it for `root` and `SUDO_USER`. Runs `sshd -T -C` for the client address and target port, then disables password and keyboard-interactive login. If `SSH_CONNECTION` is missing or invalid, the key is installed and current login methods stay enabled.
+1. **SSH port.** Accepts ports `1–65535` except the reserved `3`, `443`, `8443`, `9000`, `10443` and `40000`. Works with classic `sshd` / `ssh.service` and `ssh.socket`. Port changes are refused while UFW is active because its existing source and interface restrictions cannot be migrated safely. The SSH configuration and listener are checked, and failures trigger rollback.
+2. **SSH key.** Installs the key for `root` and `SUDO_USER`, then asks you to test it in a second terminal and explicitly confirm successful login before disabling passwords. Keep the original session open. The program also checks the effective SSH configuration; missing connection context leaves existing authentication enabled.
 3. **UFW.** Sets `default deny incoming` / `allow outgoing`, prepends the SSH rule, removes the old SSH rule after a port change and adds the rules listed in [Ports and UFW](#ports-and-ufw).
 4. **3x-ui.** Installs the panel on port `3` with a random login, password and Web Base Path, sets up the `x-ui` command and enables `systemd-timesyncd` for TLS / VLESS / Reality.
 5. **telemt.** Installs telemt on port `8443` and enables `systemd-timesyncd`.

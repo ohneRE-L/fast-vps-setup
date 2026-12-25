@@ -1397,10 +1397,10 @@ func isValidSSHPublicKey(k string) bool {
 	}
 }
 
-func hasAuthorizedKey(authKeysContent, key string) bool {
+func authorizedKeyState(authKeysContent, key string) (found, restricted bool) {
 	targetParts := strings.Fields(strings.TrimSpace(key))
 	if len(targetParts) < 2 || !validSSHKeyTypes[targetParts[0]] {
-		return false
+		return false, false
 	}
 	targetType, targetBlob := targetParts[0], targetParts[1]
 
@@ -1409,15 +1409,34 @@ func hasAuthorizedKey(authKeysContent, key string) bool {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
+		i, quoted, escaped := 0, false, false
+		for i < len(line) {
+			c := line[i]
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				quoted = !quoted
+			} else if !quoted && (c == ' ' || c == '\t') {
+				break
+			}
+			i++
 		}
-		if fields[0] == targetType && fields[1] == targetBlob {
-			return true
+		first, rest := line[:i], strings.Fields(line[i:])
+		if first == targetType && len(rest) > 0 && rest[0] == targetBlob {
+			found = true
+		}
+		if len(rest) >= 2 && rest[0] == targetType && rest[1] == targetBlob {
+			found, restricted = true, true
 		}
 	}
-	return false
+	return
+}
+
+func hasAuthorizedKey(content, key string) bool {
+	found, restricted := authorizedKeyState(content, key)
+	return found && !restricted
 }
 
 func parsePositiveIntASCII(s string) (int, bool) {

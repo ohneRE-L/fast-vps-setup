@@ -49,6 +49,81 @@ func TestLinuxSSHConfigHelpersEndToEnd(t *testing.T) {
 	}
 }
 
+func TestManagedSSHConfigPreservesUnownedFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ssh.conf")
+	original := "Port 22\nAllowUsers admin\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var rb fileRollback
+	if err := writeManagedSSHConfig(&rb, path, "Port 2222\n"); err == nil {
+		t.Fatal("unmanaged file overwritten")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != original {
+		t.Fatalf("file changed: %q, %v", data, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedSSHConfig(&rb, path, "Port 2222\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedSSHConfig(&rb, path, "Port 2200\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotSSHUnitRejectsUnknownState(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := "#!/bin/sh\ncase \"$1\" in\n is-active) echo 'Failed to connect to bus' >&2; exit 1 ;;\n is-enabled) echo enabled ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshotSSHUnit("ssh.socket"); err == nil {
+		t.Fatal("unknown active state accepted")
+	}
+}
+
+func TestAppendAuthorizedKeyRejectsRestrictedCopy(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".ssh", "authorized_keys")
+	key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "test", encodeSSHWireFields(make([]byte, 32)))
+	original := "command=\"echo a b\",restrict " + key + "\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAuthorizedKey(home, os.Getuid(), os.Getgid(), key, nil); err == nil {
+		t.Fatal("restricted key accepted")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != original {
+		t.Fatalf("authorized_keys changed: %q, %v", data, err)
+	}
+}
+
+func TestSSHPortDoesNotAlterActiveUFW(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	trace := filepath.Join(dir, "trace")
+	t.Setenv("TRACE", trace)
+	script := "#!/bin/sh\necho \"$*\" >> \"$TRACE\"\nif [ \"$1\" = status ]; then echo 'Status: active'; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "ufw"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := applySSHPort("2222", "22", ""); err == nil {
+		t.Fatal("active firewall migration accepted")
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil || string(data) != "status\n" {
+		t.Fatalf("firewall commands = %q, %v", data, err)
+	}
+}
+
 func TestLinuxWaitForFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	target := filepath.Join(tmpDir, "ready.flag")

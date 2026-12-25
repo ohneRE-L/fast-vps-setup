@@ -421,6 +421,31 @@ func main() {
 		enableBBR()
 	}
 
+	// Install the key first while existing authentication remains available.
+	// The operator must verify the corresponding private key in a second session.
+	var stagedKeyEdits []func(bool) error
+	stagedKeyCommitted := false
+	sshChangeFailed := false
+	if setupSSHKeyChoice {
+		var stageRollback fileRollback
+		_, err := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, &stagedKeyEdits, false, true)
+		confirmed := false
+		if err == nil {
+			fmt.Print("\nПроверьте вход с этим ключом во втором терминале, оставив текущую сессию открытой. Введите yes после успешного входа / Test this key in a second terminal and enter yes after successful login: ")
+			answer, readErr := readLine(reader)
+			confirmed = readErr == nil && strings.EqualFold(strings.TrimSpace(answer), "yes")
+		}
+		if err != nil || !confirmed {
+			finishSSHKeyEdits(&stagedKeyEdits, false)
+			beginStep(T.MenuOptions[1])
+			failStep()
+			log.Printf("SSH key login was not confirmed; SSH settings were not changed: %v", err)
+			sshChangeFailed = changeSSHPortChoice
+			setupSSHKeyChoice = false
+			changeSSHPortChoice = false
+		}
+	}
+
 	portChanged := false
 	sshPortUncertain := false
 	if changeSSHPortChoice {
@@ -432,6 +457,7 @@ func main() {
 			fmt.Println("\n" + T.InstallingSSHKey)
 		}
 		if err := applySSHPort(sshPort, initialSSHPort, sshKey); err != nil {
+			sshChangeFailed = true
 			results[portStep].status = stepFailed
 			failStep()
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
@@ -442,6 +468,7 @@ func main() {
 			}
 		} else {
 			portChanged = sshPort != initialSSHPort
+			stagedKeyCommitted = setupSSHKeyChoice
 		}
 	}
 
@@ -468,8 +495,10 @@ func main() {
 			log.Print("⚠️ Cannot configure SSH authentication without a confirmed port")
 		} else {
 			setupSSHKey(sshKey, sshPort)
+			stagedKeyCommitted = results[len(results)-1].status != stepFailed
 		}
 	}
+	finishSSHKeyEdits(&stagedKeyEdits, stagedKeyCommitted)
 
 	if setupDNSChoice {
 		beginStep(T.MenuOptions[8])
@@ -484,7 +513,10 @@ func main() {
 		if portChanged {
 			stalePort = initialSSHPort
 		}
-		if !isValidPort(sshPort) {
+		if sshChangeFailed {
+			failStep()
+			log.Print("⚠️ UFW setup skipped because the requested SSH port change failed")
+		} else if !isValidPort(sshPort) {
 			failStep()
 			log.Print("⚠️ Cannot configure UFW without a confirmed SSH port")
 		} else if !configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt) {

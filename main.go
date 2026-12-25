@@ -223,12 +223,26 @@ func sshKeyConfirmationPrompt(username, port string) string {
 	return fmt.Sprintf("\nПроверьте вход из второго терминала и оставьте текущую сессию открытой. Пользователь / Login: %q\nЗамените LOGIN, SERVER_ADDRESS и PRIVATE_KEY_PATH своими значениями / Replace these placeholders:\nssh -F /dev/null -o ControlMaster=no -o ControlPath=none -o IdentityFile=none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -i PRIVATE_KEY_PATH -p %s -l LOGIN SERVER_ADDRESS\nДля Windows замените /dev/null путём к пустому файлу конфигурации / On Windows, replace /dev/null with an empty config file.\nИспользуйте приватный ключ, соответствующий введённому публичному ключу. Введите yes только после успешного входа / Enter yes only after this key succeeds: ", username, port)
 }
 
-func stageAndConfirmSSHKey(reader *bufio.Reader, stage func(*[]func(bool) error) error, prompt string) (edits []func(bool) error, confirmed bool, interrupted os.Signal, err error) {
+func stageAndConfirmSSHKey(reader *bufio.Reader, stage func(*[]func(bool) error) error, prompt string, journals ...*sshKeyJournal) (edits []func(bool) error, confirmed bool, interrupted os.Signal, err error) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer func() {
+		var journal *sshKeyJournal
+		if len(journals) > 0 {
+			journal = journals[0]
+		}
+		if confirmed && journal != nil {
+			if e := journal.remove(); e != nil {
+				confirmed = false
+				err = errors.Join(err, fmt.Errorf("finalize SSH recovery journal: %w", e))
+			}
+		}
 		if !confirmed {
-			finishSSHKeyEdits(&edits, false)
+			rollbackErr := finishSSHKeyEdits(&edits, false)
+			err = errors.Join(err, rollbackErr)
+			if rollbackErr == nil && journal != nil {
+				err = errors.Join(err, journal.remove())
+			}
 		}
 		signal.Stop(signals)
 	}()
@@ -280,6 +294,11 @@ func main() {
 		log.Fatalf("❌ Error: another fast-vps-setup instance is running or lock failed / Ошибка: другой экземпляр уже запущен или не удалось создать lock: %v", err)
 	}
 	defer unlock()
+	if recovered, err := recoverSSHKeyJournal(sshKeyJournalDir); err != nil {
+		log.Fatalf("❌ SSH key recovery failed; inspect %s before continuing: %v", sshKeyJournalDir, err)
+	} else if recovered {
+		log.Print("Recovered unconfirmed SSH key changes from a previous interrupted run")
+	}
 
 	reader := bufio.NewReader(os.Stdin)
 
@@ -487,16 +506,25 @@ func main() {
 		var confirmed bool
 		var interrupted os.Signal
 		var err error
-		stagedKeyEdits, confirmed, interrupted, err = stageAndConfirmSSHKey(reader, func(edits *[]func(bool) error) error {
-			_, e := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, edits, false, true)
-			return e
-		}, sshKeyConfirmationPrompt(strings.TrimSpace(os.Getenv("SUDO_USER")), initialSSHPort))
+		journal, err := createSSHKeyJournal(sshKeyJournalDir)
+		if err == nil {
+			stagedKeyEdits, confirmed, interrupted, err = stageAndConfirmSSHKey(reader, func(edits *[]func(bool) error) error {
+				_, e := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, edits, false, true, journal)
+				return e
+			}, sshKeyConfirmationPrompt(strings.TrimSpace(os.Getenv("SUDO_USER")), initialSSHPort), journal)
+		}
 		if interrupted != nil {
+			if err != nil {
+				log.Printf("SSH key recovery remains pending: %v", err)
+			}
 			log.Printf("SSH key confirmation interrupted by %v", interrupted)
 			if sig, ok := interrupted.(syscall.Signal); ok {
 				os.Exit(128 + int(sig))
 			}
 			os.Exit(1)
+		}
+		if err != nil {
+			log.Fatalf("SSH key staging or recovery failed: %v", err)
 		}
 		if err != nil || !confirmed {
 			beginStep(T.MenuOptions[1])

@@ -340,14 +340,17 @@ func checkSSHPortAuthentication(oldPort, newPort string) error {
 	return validateSSHPortAuthentication(before, after, login == "root")
 }
 
-func finishSSHKeyEdits(edits *[]func(bool) error, commit bool) {
+func finishSSHKeyEdits(edits *[]func(bool) error, commit bool) error {
+	var failures []error
 	for i := len(*edits) - 1; i >= 0; i-- {
 		if err := (*edits)[i](commit); err != nil {
+			failures = append(failures, err)
 			failStep()
 			log.Printf("❌ Could not finalize authorized_keys: %v", err)
 		}
 	}
 	*edits = nil
+	return errors.Join(failures...)
 }
 
 const sshManagedMarker = "# Managed by fast-vps-setup\n"
@@ -614,7 +617,7 @@ func writeAuthorizedKeyToHome(homeDir string, uid, gid int, key string) error {
 	return appendAuthorizedKey(homeDir, uid, gid, key, nil)
 }
 
-func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func(bool) error) error {
+func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func(bool) error, journals ...*sshKeyJournal) error {
 	if homeDir == "" || !filepath.IsAbs(homeDir) {
 		return fmt.Errorf("invalid home directory %q", homeDir)
 	}
@@ -689,6 +692,30 @@ func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func
 			prefix = "\n"
 		}
 		addition := prefix + key + "\n"
+		var journal *sshKeyJournal
+		if len(journals) > 0 {
+			journal = journals[0]
+		}
+		if journal != nil {
+			// Make the file and its directory entries durable before recording its inode.
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			for _, path := range []string{sshDir, homeDir} {
+				d, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				err = d.Sync()
+				_ = d.Close()
+				if err != nil {
+					return err
+				}
+			}
+			if err := journal.record(authPath, f, authKeys, addition); err != nil {
+				return fmt.Errorf("record SSH key recovery: %w", err)
+			}
+		}
 		if edits != nil {
 			retained = true
 			*edits = append(*edits, func(commit bool) (err error) {
@@ -709,11 +736,19 @@ func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func
 				if !bytes.HasPrefix(got, authKeys) || !bytes.HasPrefix([]byte(addition), got[len(authKeys):]) {
 					return fmt.Errorf("%s changed during SSH setup", authPath)
 				}
-				return f.Truncate(int64(len(authKeys)))
+				if err := f.Truncate(int64(len(authKeys))); err != nil {
+					return err
+				}
+				return f.Sync()
 			})
 		}
 		if _, err := f.WriteString(addition); err != nil {
 			return fmt.Errorf("failed to write key to %s: %w", authPath, err)
+		}
+		if journal != nil {
+			if err := f.Sync(); err != nil {
+				return fmt.Errorf("sync %s: %w", authPath, err)
+			}
 		}
 	}
 
@@ -722,6 +757,11 @@ func appendAuthorizedKey(homeDir string, uid, gid int, key string, edits *[]func
 	}
 	if err := f.Chown(uid, gid); err != nil {
 		return fmt.Errorf("failed to chown %s: %w", authPath, err)
+	}
+	if len(journals) > 0 && journals[0] != nil {
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("sync %s metadata: %w", authPath, err)
+		}
 	}
 	if retained {
 		return nil
@@ -746,7 +786,7 @@ func checkSSHHome(home, uid string) error {
 	return nil
 }
 
-func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error, requireContext, installOnly bool) (bool, error) {
+func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error, requireContext, installOnly bool, journals ...*sshKeyJournal) (bool, error) {
 	key = strings.TrimSpace(key)
 	if !isValidSSHPublicKey(key) {
 		return false, fmt.Errorf("%s", T.InvalidSSHKey)
@@ -785,11 +825,11 @@ func prepareSSHKey(key, port string, rb *fileRollback, edits *[]func(bool) error
 				return false, fmt.Errorf("Failed to create /root: %w", err)
 			}
 		}
-		if err := appendAuthorizedKey("/root", 0, 0, key, edits); err != nil {
+		if err := appendAuthorizedKey("/root", 0, 0, key, edits, journals...); err != nil {
 			return false, fmt.Errorf("Failed to install SSH key for root: %v", err)
 		}
 		if hasSudoTarget {
-			if err := appendAuthorizedKey(checkHome, keyUID, keyGID, key, edits); err != nil {
+			if err := appendAuthorizedKey(checkHome, keyUID, keyGID, key, edits, journals...); err != nil {
 				return false, fmt.Errorf("install key for %s: %w", checkUser, err)
 			}
 		}

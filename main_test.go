@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -84,6 +85,8 @@ func TestLegacySSHSocketConfigMigration(t *testing.T) {
 		{"legacy scoped IPv6", "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=[fe80::1]:22%%eth0\n", true},
 		{"extra directive", valid + "Accept=yes\n", false},
 		{"malformed port", strings.Replace(valid, ":22", ":0", 1), false},
+		{"mixed ports", strings.Replace(valid, "[::1]:22", "[::1]:2222", 1), false},
+		{"noncanonical port", strings.ReplaceAll(valid, ":22", ":022"), false},
 		{"missing listener", "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,13 +121,152 @@ func TestLegacySSHSocketConfigMigration(t *testing.T) {
 
 func TestSSHKeyConfirmationPrompt(t *testing.T) {
 	prompt := sshKeyConfirmationPrompt("admin", "2222")
-	for _, want := range []string{"admin", "2222", "IdentitiesOnly=yes", "PreferredAuthentications=publickey", "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "PRIVATE_KEY_PATH", "SERVER_ADDRESS"} {
+	for _, want := range []string{"admin", "2222", "-F /dev/null", "ControlMaster=no", "ControlPath=none", "IdentityFile=none", "IdentitiesOnly=yes", "PreferredAuthentications=publickey", "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "PRIVATE_KEY_PATH", "SERVER_ADDRESS", "Windows"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
 	if !strings.Contains(sshKeyConfirmationPrompt("", ""), "CURRENT_PORT") {
 		t.Fatal("unknown port not indicated")
+	}
+}
+
+func TestSSHKeyConfirmationIgnoresOtherIdentitiesAndMultiplexing(t *testing.T) {
+	ssh, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("OpenSSH client is unavailable")
+	}
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config")
+	keyPath := filepath.Join(dir, "intended-key")
+	if err := os.WriteFile(keyPath, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	contents := "Host *\n  IdentityFile /tmp/unintended-review-key\n  ControlMaster auto\n  ControlPath /tmp/review-socket-%h-%p\n"
+	if err := os.WriteFile(config, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := exec.Command(ssh, "-G", "-F", config, "-o", "IdentitiesOnly=yes", "-i", keyPath, "example.invalid").Output()
+	if err != nil || !strings.Contains(string(baseline), "identityfile /tmp/unintended-review-key") || !strings.Contains(string(baseline), "controlmaster auto") {
+		t.Fatalf("invalid test fixture: %s %v", baseline, err)
+	}
+	var command string
+	for _, line := range strings.Split(sshKeyConfirmationPrompt("admin", "2222"), "\n") {
+		if strings.HasPrefix(line, "ssh ") {
+			command = line
+			break
+		}
+	}
+	args := strings.Fields(command)
+	for i, arg := range args {
+		switch arg {
+		case "PRIVATE_KEY_PATH":
+			args[i] = keyPath
+		case "LOGIN":
+			args[i] = "admin"
+		case "SERVER_ADDRESS":
+			args[i] = "example.invalid"
+		}
+	}
+	if len(args) == 0 {
+		t.Fatal("prompt has no SSH command")
+	}
+	out, err := exec.Command(ssh, append([]string{"-G"}, args[1:]...)...).Output()
+	if err != nil {
+		t.Fatalf("ssh -G: %v", err)
+	}
+	if strings.Contains(string(out), "unintended-review-key") || !strings.Contains(string(out), "identityfile "+keyPath) || !strings.Contains(string(out), "controlmaster false") {
+		t.Fatalf("unexpected effective configuration:\n%s", out)
+	}
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command(ssh, append([]string{"-G"}, args[1:]...)...).Output()
+	if err != nil || strings.Contains(string(out), "identityfile ~/.ssh/") || !strings.Contains(string(out), "identityfile none") {
+		t.Fatalf("missing key fell back to defaults: %s %v", out, err)
+	}
+}
+
+func TestStagedSSHKeySignalRollback(t *testing.T) {
+	if os.Getenv("STAGED_KEY_CHILD") == "1" {
+		key := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "new", encodeSSHWireFields(make([]byte, 32)))
+		_, _, interrupted, err := stageAndConfirmSSHKey(bufio.NewReader(os.Stdin), func(edits *[]func(bool) error) error {
+			return appendAuthorizedKey(os.Getenv("STAGED_KEY_HOME"), os.Getuid(), os.Getgid(), key, edits)
+		}, "READY\n")
+		if err != nil {
+			os.Exit(3)
+		}
+		if interrupted != nil {
+			os.Exit(128 + int(interrupted.(syscall.Signal)))
+		}
+		os.Exit(0)
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.Mkdir(filepath.Join(home, ".ssh"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(home, ".ssh", "authorized_keys")
+			originalKey := make([]byte, 32)
+			originalKey[0] = 1
+			original := makeWireSSHKey("ssh-ed25519", "ssh-ed25519", "existing", encodeSSHWireFields(originalKey)) + "\n"
+			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStagedSSHKeySignalRollback$")
+			cmd.Env = append(os.Environ(), "STAGED_KEY_CHILD=1", "STAGED_KEY_HOME="+home)
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(stdout).ReadString('\n')
+			if err != nil || line != "READY\n" {
+				_ = cmd.Process.Kill()
+				t.Fatalf("child not ready: %q, %v", line, err)
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			err = cmd.Wait()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128+int(sig) {
+				t.Fatalf("child exit = %v", err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != original {
+				t.Fatalf("key not rolled back: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestOpenPublicPanelPortRequiresConfiguredFirewall(t *testing.T) {
+	for _, tc := range []struct{ configured, public, want bool }{{false, true, false}, {true, false, false}, {true, true, true}} {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		t.Setenv("TRACE", filepath.Join(dir, "trace"))
+		if err := os.WriteFile(filepath.Join(dir, "ufw"), []byte("#!/bin/sh\necho \"$*\" >> \"$TRACE\"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		openPublicPanelPort(tc.configured, tc.public)
+		data, err := os.ReadFile(filepath.Join(dir, "trace"))
+		if tc.want && (err != nil || string(data) != "allow 3/tcp comment PANEL\n") {
+			t.Fatalf("missing rule: %q %v", data, err)
+		}
+		if !tc.want && !os.IsNotExist(err) {
+			t.Fatalf("unexpected firewall change: %q %v", data, err)
+		}
 	}
 }
 
@@ -150,6 +292,10 @@ func TestSSHSocketInUseFailsClosed(t *testing.T) {
 		{"active", `case "$1" in show) echo loaded;; is-active) echo active;; is-enabled) echo disabled; exit 1;; esac`, true, ""},
 		{"enabled runtime", `case "$1" in show) echo loaded;; is-active) echo inactive; exit 3;; is-enabled) echo enabled-runtime;; esac`, true, ""},
 		{"static inactive", `case "$1" in show) echo loaded;; is-active) echo inactive; exit 3;; is-enabled) echo static;; esac`, false, ""},
+		{"masked inactive", `case "$1" in show) echo masked;; is-active) echo inactive; exit 3;; is-enabled) echo masked; exit 1;; esac`, false, ""},
+		{"masked runtime inactive", `case "$1" in show) echo masked;; is-active) echo inactive; exit 3;; is-enabled) echo masked-runtime; exit 1;; esac`, false, ""},
+		{"linked active", `case "$1" in show) echo loaded;; is-active) echo active;; is-enabled) echo linked; exit 1;; esac`, true, ""},
+		{"linked inactive", `case "$1" in show) echo loaded;; is-active) echo inactive; exit 3;; is-enabled) echo linked-runtime; exit 1;; esac`, false, ""},
 		{"load failure", `echo 'bus failure' >&2; exit 1`, false, "bus failure"},
 		{"active failure", `case "$1" in show) echo loaded;; *) echo 'active failure' >&2; exit 1;; esac`, false, "active failure"},
 		{"enabled failure", `case "$1" in show) echo loaded;; is-active) echo active;; *) echo 'enabled failure' >&2; exit 1;; esac`, false, "enabled failure"},
@@ -283,7 +429,11 @@ case "$1" in
    if [ "$FAILURE" = reload ] && [ ! -e "$STATE_DIR/failed" ]; then echo 1 > "$STATE_DIR/failed"; echo 1 > "$STATE_DIR/injected"; exit 1; fi ;;
  stop) echo inactive > "$STATE_DIR/service-active" ;;
  restart)
-   if [ "$2" = ssh.socket ]; then echo active > "$STATE_DIR/socket-active"
+   if [ "$2" = ssh.socket ]; then
+     IFS= read -r state < "$STATE_DIR/service-active"
+     if [ "$state" = active ] && [ -z "$3" ]; then echo EBUSY >&2; exit 1; fi
+     echo active > "$STATE_DIR/socket-active"
+     if [ -n "$3" ]; then echo active > "$STATE_DIR/service-active"; fi
    elif [ "$FAILURE" = restart ]; then echo 1 > "$STATE_DIR/injected"; exit 1
    else echo active > "$STATE_DIR/service-active"; fi ;;
 esac
@@ -305,7 +455,11 @@ esac
 				t.Fatalf("failure was not reached: %v", err)
 			}
 			trace, err := os.ReadFile(filepath.Join(dir, "trace"))
-			if err != nil || !strings.Contains(string(trace), "restart ssh.socket\n") {
+			restartCommand := "restart ssh.socket\n"
+			if tc.serviceActive {
+				restartCommand = "restart ssh.socket ssh\n"
+			}
+			if err != nil || !strings.Contains(string(trace), restartCommand) {
 				t.Fatalf("socket was not restarted: %s (%v)", trace, err)
 			}
 			for name, want := range map[string]string{"socket-active": "active", "socket-enabled": tc.socketEnabled, "service-active": "inactive", "service-enabled": tc.serviceEnabled} {

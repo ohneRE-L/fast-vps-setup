@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -219,7 +220,52 @@ func sshKeyConfirmationPrompt(username, port string) string {
 	if !isValidPort(port) {
 		port = "CURRENT_PORT"
 	}
-	return fmt.Sprintf("\nПроверьте вход из второго терминала и оставьте текущую сессию открытой. Пользователь / Login: %q\nЗамените LOGIN, SERVER_ADDRESS и PRIVATE_KEY_PATH своими значениями / Replace these placeholders:\nssh -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -i PRIVATE_KEY_PATH -p %s -l LOGIN SERVER_ADDRESS\nИспользуйте приватный ключ, соответствующий введённому публичному ключу. Введите yes только после успешного входа / Enter yes only after this key succeeds: ", username, port)
+	return fmt.Sprintf("\nПроверьте вход из второго терминала и оставьте текущую сессию открытой. Пользователь / Login: %q\nЗамените LOGIN, SERVER_ADDRESS и PRIVATE_KEY_PATH своими значениями / Replace these placeholders:\nssh -F /dev/null -o ControlMaster=no -o ControlPath=none -o IdentityFile=none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -i PRIVATE_KEY_PATH -p %s -l LOGIN SERVER_ADDRESS\nДля Windows замените /dev/null путём к пустому файлу конфигурации / On Windows, replace /dev/null with an empty config file.\nИспользуйте приватный ключ, соответствующий введённому публичному ключу. Введите yes только после успешного входа / Enter yes only after this key succeeds: ", username, port)
+}
+
+func stageAndConfirmSSHKey(reader *bufio.Reader, stage func(*[]func(bool) error) error, prompt string) (edits []func(bool) error, confirmed bool, interrupted os.Signal, err error) {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer func() {
+		if !confirmed {
+			finishSSHKeyEdits(&edits, false)
+		}
+		signal.Stop(signals)
+	}()
+	err = stage(&edits)
+	select {
+	case interrupted = <-signals:
+		return
+	default:
+	}
+	if err != nil {
+		return
+	}
+	fmt.Print(prompt)
+	type readResult struct {
+		line string
+		err  error
+	}
+	result := make(chan readResult, 1)
+	go func() { line, e := readLine(reader); result <- readResult{line, e} }()
+	select {
+	case interrupted = <-signals:
+		return
+	case r := <-result:
+		select {
+		case interrupted = <-signals:
+			return
+		default:
+		}
+		confirmed = r.err == nil && strings.EqualFold(strings.TrimSpace(r.line), "yes")
+		return
+	}
+}
+
+func openPublicPanelPort(ufwConfiguredOK, publicPanel bool) {
+	if ufwConfiguredOK && publicPanel {
+		_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
+	}
 }
 
 func main() {
@@ -438,15 +484,21 @@ func main() {
 	sshChangeFailed := false
 	if setupSSHKeyChoice {
 		var stageRollback fileRollback
-		_, err := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, &stagedKeyEdits, false, true)
-		confirmed := false
-		if err == nil {
-			fmt.Print(sshKeyConfirmationPrompt(strings.TrimSpace(os.Getenv("SUDO_USER")), initialSSHPort))
-			answer, readErr := readLine(reader)
-			confirmed = readErr == nil && strings.EqualFold(strings.TrimSpace(answer), "yes")
+		var confirmed bool
+		var interrupted os.Signal
+		var err error
+		stagedKeyEdits, confirmed, interrupted, err = stageAndConfirmSSHKey(reader, func(edits *[]func(bool) error) error {
+			_, e := prepareSSHKey(sshKey, initialSSHPort, &stageRollback, edits, false, true)
+			return e
+		}, sshKeyConfirmationPrompt(strings.TrimSpace(os.Getenv("SUDO_USER")), initialSSHPort))
+		if interrupted != nil {
+			log.Printf("SSH key confirmation interrupted by %v", interrupted)
+			if sig, ok := interrupted.(syscall.Signal); ok {
+				os.Exit(128 + int(sig))
+			}
+			os.Exit(1)
 		}
 		if err != nil || !confirmed {
-			finishSSHKeyEdits(&stagedKeyEdits, false)
 			beginStep(T.MenuOptions[1])
 			failStep()
 			log.Printf("SSH key login was not confirmed; SSH settings were not changed: %v", err)
@@ -519,6 +571,7 @@ func main() {
 		setupDNS(dnsMode)
 	}
 
+	ufwConfiguredOK := false
 	if configureUFWChoice {
 		beginStep(T.MenuOptions[2])
 		fmt.Println("\n" + T.UFWSetup)
@@ -532,8 +585,11 @@ func main() {
 		} else if !isValidPort(sshPort) {
 			failStep()
 			log.Print("⚠️ Cannot configure UFW without a confirmed SSH port")
-		} else if !configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt) {
-			failStep()
+		} else {
+			ufwConfiguredOK = configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt)
+			if !ufwConfiguredOK {
+				failStep()
+			}
 		}
 	}
 
@@ -571,9 +627,7 @@ func main() {
 			log.Printf("❌ 3x-ui setup failed: %v\n", err)
 		} else {
 			xuiConfiguredOK = true
-			if configureUFWChoice && publicPanel {
-				_ = run("ufw", "allow", "3/tcp", "comment", "PANEL")
-			}
+			openPublicPanelPort(ufwConfiguredOK, publicPanel)
 		}
 	}
 

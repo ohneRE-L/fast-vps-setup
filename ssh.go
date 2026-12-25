@@ -374,7 +374,7 @@ func isLegacySSHSocketConfig(data string) bool {
 	if len(lines) == 0 {
 		return false
 	}
-	previous := ""
+	previous, previousPort := "", ""
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "ListenStream=") {
 			return false
@@ -386,7 +386,8 @@ func isLegacySSHSocketConfig(data string) bool {
 			host += "%" + zone
 		}
 		ip, ipErr := netip.ParseAddr(host)
-		if err != nil || ipErr != nil || !isValidPort(port) || (hasZone && ip.Zone() == "") || (previous != "" && host <= previous) {
+		portNumber, portErr := strconv.Atoi(port)
+		if err != nil || ipErr != nil || !isValidPort(port) || portErr != nil || strconv.Itoa(portNumber) != port || (previousPort != "" && port != previousPort) || (hasZone && ip.Zone() == "") || (previous != "" && host <= previous) {
 			return false
 		}
 		canonical := net.JoinHostPort(ip.String(), port)
@@ -397,6 +398,7 @@ func isLegacySSHSocketConfig(data string) bool {
 			return false
 		}
 		previous = host
+		previousPort = port
 	}
 	return true
 }
@@ -980,20 +982,18 @@ func sshSocketInUse() (bool, error) {
 	if err != nil || !installed {
 		return false, err
 	}
-	s, err := snapshotSSHUnit("ssh.socket")
+	active, err := isServiceActive("ssh.socket")
 	if err != nil {
 		return false, err
 	}
-	return s.active || s.enabled == "enabled" || s.enabled == "enabled-runtime", nil
+	enabled, err := sshUnitEnabledState("ssh.socket")
+	if err != nil {
+		return false, err
+	}
+	return active || enabled == "enabled" || enabled == "enabled-runtime", nil
 }
 
-func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
-	s := sshUnitSnapshot{name: name}
-	var err error
-	s.active, err = isServiceActive(name)
-	if err != nil {
-		return s, err
-	}
+func sshUnitEnabledState(name string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("systemctl", "is-enabled", name)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -1003,10 +1003,23 @@ func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
 	if errors.As(cmdErr, &exitErr) {
 		code = exitErr.ExitCode()
 	}
-	if _, err = parseServiceEnabledState(stdout.String(), stderr.String(), code, cmdErr); err != nil {
+	if _, err := parseServiceEnabledState(stdout.String(), stderr.String(), code, cmdErr); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
+	s := sshUnitSnapshot{name: name}
+	var err error
+	s.active, err = isServiceActive(name)
+	if err != nil {
 		return s, err
 	}
-	s.enabled = strings.TrimSpace(stdout.String())
+	s.enabled, err = sshUnitEnabledState(name)
+	if err != nil {
+		return s, err
+	}
 	switch s.enabled {
 	case "enabled", "enabled-runtime", "disabled", "static", "indirect", "alias", "generated":
 	default:
@@ -1090,18 +1103,34 @@ func disableSSHSocket(preservedPort string) {
 				log.Printf("SSH socket enablement rollback failed: %v", err)
 			}
 			if socket.active {
-				if err := run("systemctl", "restart", "ssh.socket"); err != nil {
+				args := []string{"restart", "ssh.socket"}
+				if service.active {
+					args = append(args, service.name)
+				}
+				if err := run("systemctl", args...); err != nil {
 					log.Printf("SSH socket rollback failed: %v", err)
 				}
 			}
 		}
-		if service.active {
+		if service.active && !socket.active {
 			if err := run("systemctl", "restart", service.name); err != nil {
 				log.Printf("SSH service rollback failed: %v", err)
 			}
 		}
-		if err := verifySSHPort(preservedPort); err != nil {
-			log.Printf("SSH rollback verification failed: %v", err)
+		if socketExists && socket.active {
+			if active, err := isServiceActive("ssh.socket"); err != nil || !active {
+				log.Printf("SSH socket rollback state verification failed: active=%v err=%v", active, err)
+			}
+		}
+		if service.active {
+			if active, err := isServiceActive(service.name); err != nil || !active {
+				log.Printf("SSH service rollback state verification failed: active=%v err=%v", active, err)
+			}
+		}
+		if preservedPort != "" {
+			if err := verifySSHPort(preservedPort); err != nil {
+				log.Printf("SSH rollback verification failed: %v", err)
+			}
 		}
 	}
 

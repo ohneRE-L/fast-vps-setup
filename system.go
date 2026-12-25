@@ -383,6 +383,7 @@ func tuneConntrack() {
 	curMax, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil || curMax <= 0 {
 		warnStep()
+		log.Printf("⚠️ Invalid nf_conntrack_max value %q: %v", strings.TrimSpace(string(data)), err)
 		return
 	}
 
@@ -561,6 +562,19 @@ func installTelemt() error {
 	return run("sh", tmpPath, "--port", "8443")
 }
 
+func cronServiceInstalled() (bool, error) {
+	for _, unit := range []string{"cron.service", "crond.service"} {
+		installed, err := isServiceInstalled(unit)
+		if err != nil {
+			return false, fmt.Errorf("inspect %s: %w", unit, err)
+		}
+		if installed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func setupWarpWatchdog() {
 	_, errCLI := exec.LookPath("warp-cli")
 	_, errSvc := exec.LookPath("warp-svc")
@@ -570,16 +584,25 @@ func setupWarpWatchdog() {
 		return
 	}
 
-	if exec.Command("systemctl", "cat", "cron.service").Run() != nil && exec.Command("systemctl", "cat", "crond.service").Run() != nil {
+	installed, err := cronServiceInstalled()
+	if err != nil {
+		failStep()
+		log.Printf("⚠️ Cannot determine cron service state: %v", err)
+		return
+	}
+	if !installed {
 		ensureAptUpdated()
 		if err := aptInstall("cron"); err != nil {
 			failStep()
 			log.Printf("⚠️ Failed to install cron for WARP Watchdog: %v\n", err)
+			return
 		}
 	}
-	if err := exec.Command("systemctl", "enable", "--now", "cron").Run(); err != nil {
-		if fallbackErr := exec.Command("systemctl", "enable", "--now", "crond").Run(); fallbackErr != nil {
+	if out, err := exec.Command("systemctl", "enable", "--now", "cron").CombinedOutput(); err != nil {
+		if fallbackOut, fallbackErr := exec.Command("systemctl", "enable", "--now", "crond").CombinedOutput(); fallbackErr != nil {
 			failStep()
+			log.Printf("⚠️ Failed to start cron (%v: %s) and crond (%v: %s)", err, strings.TrimSpace(string(out)), fallbackErr, strings.TrimSpace(string(fallbackOut)))
+			return
 		}
 	}
 
@@ -1068,7 +1091,12 @@ func panelOwnsListener(listeners []byte, pid, port string, public bool) bool {
 		if public {
 			expectedAddress = host == "0.0.0.0" || host == "*" || host == "::"
 		}
-		if len(fields) < 6 || !strings.Contains(strings.Join(fields[5:], " "), owner) || !expectedAddress {
+		if len(fields) < 6 || !expectedAddress {
+			return false
+		}
+		processes := strings.Join(fields[5:], " ")
+		owners := strings.Count(processes, owner)
+		if owners == 0 || owners != strings.Count(processes, ",pid=") {
 			return false
 		}
 		matched = true
@@ -1223,8 +1251,10 @@ func enableBBR() {
 		warnStep()
 		log.Printf("⚠️ modprobe tcp_bbr failed (kernel may lack tcp_bbr or run inside container): %v\n", err)
 	}
-	_ = os.MkdirAll("/etc/modules-load.d", 0755)
-	if err := os.WriteFile("/etc/modules-load.d/bbr.conf", []byte("tcp_bbr\n"), 0644); err != nil {
+	if err := os.MkdirAll("/etc/modules-load.d", 0755); err != nil {
+		failStep()
+		log.Printf("⚠️ Failed to create /etc/modules-load.d: %v\n", err)
+	} else if err := os.WriteFile("/etc/modules-load.d/bbr.conf", []byte("tcp_bbr\n"), 0644); err != nil {
 		failStep()
 		log.Printf("⚠️ Failed to write /etc/modules-load.d/bbr.conf: %v\n", err)
 	}
@@ -1351,6 +1381,9 @@ func configureFail2BanSSH(jailPath, sshPort string, install bool) error {
 	}
 	if err := run("systemctl", "restart", "fail2ban"); err != nil {
 		var rollbackErrs []error
+		if !wasActive {
+			rollbackErrs = append(rollbackErrs, run("systemctl", "stop", "fail2ban"))
+		}
 		if enabledChanged {
 			rollbackErrs = append(rollbackErrs, run("systemctl", "disable", "fail2ban"))
 		}

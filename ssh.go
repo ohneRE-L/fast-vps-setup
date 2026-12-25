@@ -501,9 +501,11 @@ func applySSHPort(port, prevPort, key string) error {
 		return err
 	}
 
-	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
-	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
-	socket := isSSHSocketActive(string(outActive), string(outEnabled))
+	socket, err := sshSocketInUse()
+	if err != nil {
+		restoreSSHFiles(&rb)
+		return fmt.Errorf("cannot determine ssh.socket state: %w", err)
+	}
 	var socketConfig string
 	if socket {
 		socketConfig, err = currentSSHSocketConfig(string(outT), port)
@@ -522,9 +524,15 @@ func applySSHPort(port, prevPort, key string) error {
 
 	activeUnit := ""
 	if socket {
-		if active, err := isServiceActive("ssh"); err == nil && active {
+		if active, err := isServiceActive("ssh"); err != nil {
+			restoreSSHFiles(&rb)
+			return fmt.Errorf("cannot determine ssh service state: %w", err)
+		} else if active {
 			activeUnit = "ssh"
-		} else if active, err := isServiceActive("sshd"); err == nil && active {
+		} else if active, err := isServiceActive("sshd"); err != nil {
+			restoreSSHFiles(&rb)
+			return fmt.Errorf("cannot determine sshd service state: %w", err)
+		} else if active {
 			activeUnit = "sshd"
 		}
 	}
@@ -910,9 +918,15 @@ func setupSSHKey(key, port string) {
 		return
 	}
 
-	outActive, _ := exec.Command("systemctl", "is-active", "ssh.socket").Output()
-	outEnabled, _ := exec.Command("systemctl", "is-enabled", "ssh.socket").Output()
-	if isSSHSocketActive(string(outActive), string(outEnabled)) {
+	socket, err := sshSocketInUse()
+	if err != nil {
+		failStep()
+		finishSSHKeyEdits(&edits, false)
+		restoreSSHFiles(&rb)
+		log.Printf("⚠️ Could not determine ssh.socket state, reverting configuration: %v", err)
+		return
+	}
+	if socket {
 		activeUnit := ""
 		if active, err := isServiceActive("ssh"); err != nil {
 			failStep()
@@ -961,6 +975,18 @@ type sshUnitSnapshot struct {
 	active        bool
 }
 
+func sshSocketInUse() (bool, error) {
+	installed, err := isServiceInstalled("ssh.socket")
+	if err != nil || !installed {
+		return false, err
+	}
+	s, err := snapshotSSHUnit("ssh.socket")
+	if err != nil {
+		return false, err
+	}
+	return s.active || s.enabled == "enabled" || s.enabled == "enabled-runtime", nil
+}
+
 func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
 	s := sshUnitSnapshot{name: name}
 	var err error
@@ -968,16 +994,19 @@ func snapshotSSHUnit(name string) (sshUnitSnapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	out, cmdErr := exec.Command("systemctl", "is-enabled", name).Output()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("systemctl", "is-enabled", name)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmdErr := cmd.Run()
 	code := 0
 	var exitErr *exec.ExitError
 	if errors.As(cmdErr, &exitErr) {
 		code = exitErr.ExitCode()
 	}
-	if _, err = parseServiceEnabledState(string(out), "", code, cmdErr); err != nil {
+	if _, err = parseServiceEnabledState(stdout.String(), stderr.String(), code, cmdErr); err != nil {
 		return s, err
 	}
-	s.enabled = strings.TrimSpace(string(out))
+	s.enabled = strings.TrimSpace(stdout.String())
 	switch s.enabled {
 	case "enabled", "enabled-runtime", "disabled", "static", "indirect", "alias", "generated":
 	default:

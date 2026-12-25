@@ -140,6 +140,83 @@ func TestSnapshotSSHUnitRejectsUnknownState(t *testing.T) {
 	}
 }
 
+func TestSSHSocketInUseFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, script  string
+		want          bool
+		errorContains string
+	}{
+		{"absent", `case "$1" in show) echo not-found;; *) exit 99;; esac`, false, ""},
+		{"active", `case "$1" in show) echo loaded;; is-active) echo active;; is-enabled) echo disabled; exit 1;; esac`, true, ""},
+		{"enabled runtime", `case "$1" in show) echo loaded;; is-active) echo inactive; exit 3;; is-enabled) echo enabled-runtime;; esac`, true, ""},
+		{"static inactive", `case "$1" in show) echo loaded;; is-active) echo inactive; exit 3;; is-enabled) echo static;; esac`, false, ""},
+		{"load failure", `echo 'bus failure' >&2; exit 1`, false, "bus failure"},
+		{"active failure", `case "$1" in show) echo loaded;; *) echo 'active failure' >&2; exit 1;; esac`, false, "active failure"},
+		{"enabled failure", `case "$1" in show) echo loaded;; is-active) echo active;; *) echo 'enabled failure' >&2; exit 1;; esac`, false, "enabled failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+tc.script+"\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			got, err := sshSocketInUse()
+			if got != tc.want || (tc.errorContains == "" && err != nil) || (tc.errorContains != "" && (err == nil || !strings.Contains(err.Error(), tc.errorContains))) {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCronServiceInstalled(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		want         bool
+		wantErr      bool
+	}{
+		{"cron", `echo loaded`, true, false},
+		{"crond", `if [ "$5" = cron.service ]; then echo not-found; else echo loaded; fi`, true, false},
+		{"absent", `echo not-found`, false, false},
+		{"bus failure", `echo 'bus failure' >&2; exit 1`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+tc.script+"\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			got, err := cronServiceInstalled()
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestWarpWatchdogStopsOnSystemdFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	trace := filepath.Join(dir, "trace")
+	t.Setenv("TRACE", trace)
+	for name, script := range map[string]string{
+		"warp-cli":  "exit 0",
+		"systemctl": `echo "$*" >> "$TRACE"; echo 'bus failure' >&2; exit 1`,
+		"apt-get":   `echo 'unexpected apt-get' >> "$TRACE"; exit 1`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldResults := results
+	results = []stepResult{{label: "warp"}}
+	defer func() { results = oldResults }()
+	setupWarpWatchdog()
+	data, err := os.ReadFile(trace)
+	if err != nil || results[0].status != stepFailed || string(data) != "show -p LoadState --value cron.service\n" {
+		t.Fatalf("unexpected result: status=%v trace=%q err=%v", results[0].status, data, err)
+	}
+}
+
 func TestDisableSSHSocketRestoresStateOnFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, failure, socketEnabled, serviceEnabled string
@@ -590,6 +667,11 @@ func TestConfigureFail2BanSSH(t *testing.T) {
 			t.Setenv("TRACE", trace)
 			enabledFile := filepath.Join(dir, "enabled_state")
 			t.Setenv("ENABLED_FILE", enabledFile)
+			activeFile := filepath.Join(dir, "active_state")
+			t.Setenv("ACTIVE_FILE", activeFile)
+			if err := os.WriteFile(activeFile, []byte("inactive\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			initEnabled := "disabled"
 			if stage == "already-enabled" {
 				initEnabled = "enabled"
@@ -619,9 +701,10 @@ case "$1" in
     if [ "$FAIL_STAGE" = enable-partial ]; then exit 1; fi ;;
   disable)
     echo disabled > "$ENABLED_FILE" ;;
+  stop) echo inactive > "$ACTIVE_FILE" ;;
   restart) if [ "$FAIL_STAGE" = restart ] || [ "$FAIL_STAGE" = restart-from-inactive ] || [ "$FAIL_STAGE" = sync-restart ]; then
     while IFS= read -r line; do
-      if [ "$line" = 'port = 2222' ]; then exit 1; fi
+      if [ "$line" = 'port = 2222' ]; then echo active > "$ACTIVE_FILE"; exit 1; fi
     done < "$JAIL_CONFIG"
   fi ;;
 esac
@@ -658,7 +741,7 @@ esac
 			case "restart":
 				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\ndisable\nrestart\n"
 			case "restart-from-inactive":
-				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\ndisable\n"
+				wantTrace = "is-active\nis-enabled\nvalidate\nenable\nrestart\nstop\ndisable\n"
 			case "sync-inactive":
 				wantConfig = strings.Replace(before, "port = 22\n", "port = 2222\n", 1)
 				wantTrace = "is-active\nvalidate\n"
@@ -678,12 +761,20 @@ esac
 			if content, err := os.ReadFile(enabledFile); err != nil || strings.TrimSpace(string(content)) != wantEnabled {
 				t.Fatalf("enabled state = %q, want %q, err=%v", content, wantEnabled, err)
 			}
+			if stage == "restart-from-inactive" {
+				content, err := os.ReadFile(activeFile)
+				if err != nil || strings.TrimSpace(string(content)) != "inactive" {
+					t.Fatalf("partially started service not stopped: %q, %v", content, err)
+				}
+			}
 		})
 	}
 }
 
 func TestPanelOwnsListener(t *testing.T) {
 	own := "LISTEN 0 4096 127.0.0.1:3 0.0.0.0:* users:((\"x-ui\",pid=1234,fd=7))\n"
+	shared := strings.Replace(own, ",fd=7))", ",fd=7),(\"other\",pid=9876,fd=9))", 1)
+	sameProcess := strings.Replace(own, ",fd=7))", ",fd=7),(\"x-ui\",pid=1234,fd=9))", 1)
 	foreign := strings.Replace(own, "pid=1234", "pid=12345", 1)
 	wildcard := strings.Replace(own, "127.0.0.1:3", "0.0.0.0:3", 1)
 	for _, test := range []struct {
@@ -693,6 +784,8 @@ func TestPanelOwnsListener(t *testing.T) {
 		{own, false, true},
 		{foreign, false, false},
 		{own + foreign, false, false},
+		{shared, false, false},
+		{sameProcess, false, true},
 		{wildcard, false, false},
 		{wildcard, true, true},
 		{"", false, false},

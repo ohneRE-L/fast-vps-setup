@@ -131,6 +131,48 @@ func TestSSHKeyConfirmationPrompt(t *testing.T) {
 	}
 }
 
+func TestConfirmUFWSSHPort(t *testing.T) {
+	for _, tc := range []struct {
+		answer string
+		want   bool
+	}{{"yes\n", true}, {"no\n", false}, {"", false}} {
+		got, err := confirmUFWSSHPort(bufio.NewReader(strings.NewReader(tc.answer)), "2222", make(chan os.Signal, 1))
+		if got != tc.want || (tc.answer != "" && err != nil) {
+			t.Fatalf("answer %q: %v %v", tc.answer, got, err)
+		}
+	}
+	signals := make(chan os.Signal, 1)
+	signals <- syscall.SIGTERM
+	got, err := confirmUFWSSHPort(bufio.NewReader(strings.NewReader("yes\n")), "2222", signals)
+	var interrupted *sshPortInterrupted
+	if got || !errors.As(err, &interrupted) {
+		t.Fatalf("signal ignored: %v %v", got, err)
+	}
+}
+
+func TestSSHListenerHosts(t *testing.T) {
+	listener := `LISTEN 0 128 127.0.0.1:2222 0.0.0.0:* users:(("sshd",pid=42,fd=3))`
+	got, err := sshListenerHosts(listener, "2222", 42)
+	if err != nil || len(got) != 1 || got[0] != "127.0.0.1" {
+		t.Fatalf("loopback listener: %v, %v", got, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(listener, "pid=42", "pid=43", 1),
+		strings.Replace(listener, ",fd=3))", `,fd=3),("other",pid=43,fd=4))`, 1),
+		strings.Replace(listener, "127.0.0.1:", "127.0.0.1%lo:", 1),
+		"LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*",
+	} {
+		if _, err := sshListenerHosts(bad, "2222", 42); err == nil {
+			t.Fatalf("accepted unsafe socket %q", bad)
+		}
+	}
+	dual := `LISTEN 0 4096 *:22 *:* users:(("sshd",pid=42,fd=3),("systemd",pid=1,fd=44))`
+	got, err = sshListenerHosts(dual, "22", 0)
+	if err != nil || strings.Join(got, ",") != "0.0.0.0,::" {
+		t.Fatalf("dual stack socket: %v, %v", got, err)
+	}
+}
+
 func TestSSHKeyConfirmationIgnoresOtherIdentitiesAndMultiplexing(t *testing.T) {
 	ssh, err := exec.LookPath("ssh")
 	if err != nil {
@@ -702,6 +744,12 @@ func TestSSHSocketConfig(t *testing.T) {
 	got, err = sshSocketConfig(dump, "2222", loopback, false)
 	if err != nil || got != "[Socket]\nListenStream=\nBindIPv6Only=ipv6-only\nListenStream=127.0.0.1:2222\n" {
 		t.Fatalf("loopback socket: %q, %v", got, err)
+	}
+	if err := verifySocketBindings(dump, "2222", []string{"127.0.0.1"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySocketBindings(dump, "2222", []string{"0.0.0.0", "::"}, got); err == nil {
+		t.Fatal("accepted wildcard listeners for loopback-only socket")
 	}
 	if _, err := sshSocketConfig("port 2222\nlistenaddress 192.0.2.1:2222", "2222", loopback, false); err == nil {
 		t.Fatal("accepted conflicting listener addresses")

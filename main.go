@@ -282,6 +282,32 @@ func openPublicPanelPort(ufwConfiguredOK, publicPanel bool) {
 	}
 }
 
+func confirmUFWSSHPort(reader *bufio.Reader, port string, signals <-chan os.Signal) (bool, error) {
+	fmt.Printf("\nОставьте текущую сессию открытой. Во втором терминале проверьте вход на новый порт.\nssh -o ControlMaster=no -o ControlPath=none -p %s LOGIN@SERVER_ADDRESS\nВведите yes в течение 5 минут после успешного входа / Keep this session open. Test login in another terminal and enter yes within 5 minutes: ", port)
+	timer := time.NewTimer(5 * time.Minute)
+	defer timer.Stop()
+	type readResult struct {
+		line string
+		err  error
+	}
+	result := make(chan readResult, 1)
+	go func() { line, err := readLine(reader); result <- readResult{line, err} }()
+	select {
+	case <-timer.C:
+		return false, fmt.Errorf("SSH port confirmation timed out")
+	case sig := <-signals:
+		return false, &sshPortInterrupted{signal: sig}
+	case r := <-result:
+		if err := sshPortSignalError(signals); err != nil {
+			return false, err
+		}
+		if r.err != nil {
+			return false, r.err
+		}
+		return strings.EqualFold(strings.TrimSpace(r.line), "yes"), nil
+	}
+}
+
 func main() {
 	if _, err := os.Stat("/etc/debian_version"); os.IsNotExist(err) {
 		log.Fatalf("❌ Error: This script is only intended for Debian / Ubuntu! / Ошибка: Этот скрипт предназначен только для Debian / Ubuntu!")
@@ -294,10 +320,16 @@ func main() {
 		log.Fatalf("❌ Error: another fast-vps-setup instance is running or lock failed / Ошибка: другой экземпляр уже запущен или не удалось создать lock: %v", err)
 	}
 	defer unlock()
-	if recovered, err := recoverSSHKeyJournal(sshKeyJournalDir); err != nil {
-		log.Fatalf("❌ SSH key recovery failed; inspect %s before continuing: %v", sshKeyJournalDir, err)
-	} else if recovered {
+	keysRecovered, keyErr := recoverSSHKeyJournal(sshKeyJournalDir)
+	ufwRecovered, ufwErr := recoverUFWSSHJournal(sshKeyJournalDir, systemUFWSSHBackend(), verifyOriginalSSHPort)
+	if keysRecovered {
 		log.Print("Recovered unconfirmed SSH key changes from a previous interrupted run")
+	}
+	if ufwRecovered {
+		log.Print("Rolled back interrupted SSH port migration in UFW")
+	}
+	if err := errors.Join(keyErr, ufwErr); err != nil {
+		log.Fatalf("❌ SSH recovery failed; inspect %s before continuing: %v", sshKeyJournalDir, err)
 	}
 
 	reader := bufio.NewReader(os.Stdin)
@@ -540,6 +572,7 @@ func main() {
 	}
 
 	portChanged := false
+	ufwMigration := false
 	sshPortUncertain := false
 	if changeSSHPortChoice {
 		portStep := len(results)
@@ -549,11 +582,22 @@ func main() {
 			beginStep(T.MenuOptions[1])
 			fmt.Println("\n" + T.InstallingSSHKey)
 		}
-		if err := applySSHPort(sshPort, initialSSHPort, sshKey); err != nil {
+		if err := applySSHPort(sshPort, initialSSHPort, sshKey, func(port string, signals <-chan os.Signal) (bool, error) {
+			ufwMigration = true
+			return confirmUFWSSHPort(reader, port, signals)
+		}); err != nil {
 			sshChangeFailed = true
 			results[portStep].status = stepFailed
 			failStep()
 			log.Printf("⚠️ %s: %v\n", T.SSHPortApplyFailed, err)
+			var interrupted *sshPortInterrupted
+			if errors.As(err, &interrupted) {
+				finishSSHKeyEdits(&stagedKeyEdits, false)
+				if sig, ok := interrupted.signal.(syscall.Signal); ok {
+					os.Exit(128 + int(sig))
+				}
+				os.Exit(1)
+			}
 			sshPort = initialSSHPort
 			sshPortUncertain = !isValidPort(sshPort) || verifySSHPort(sshPort) != nil
 			if sshPortUncertain {
@@ -568,9 +612,12 @@ func main() {
 	if disableSSHSocketChoice {
 		beginStep(T.MenuOptions[9])
 		fmt.Println("\n" + T.DisablingSocket)
-		if !isValidPort(sshPort) || sshPortUncertain {
+		if sshChangeFailed || !isValidPort(sshPort) || sshPortUncertain {
 			failStep()
 			log.Print("⚠️ Cannot switch SSH socket mode without a confirmed port")
+		} else if ufwMigration && verifyStandaloneBindings(sshPort) != nil {
+			warnStep()
+			log.Print("⚠️ Keeping ssh.socket because standalone SSH bindings could not be verified")
 		} else {
 			disableSSHSocket(sshPort)
 			if results[len(results)-1].status == stepFailed && verifySSHPort(sshPort) != nil {
@@ -613,6 +660,15 @@ func main() {
 		} else if !isValidPort(sshPort) {
 			failStep()
 			log.Print("⚠️ Cannot configure UFW without a confirmed SSH port")
+		} else if ufwMigration {
+			warnStep()
+			log.Print("⚠️ UFW setup skipped after SSH port migration to preserve existing firewall policy")
+		} else if active, err := isUFWActive(); err != nil {
+			failStep()
+			log.Printf("⚠️ Cannot configure UFW: %v", err)
+		} else if changeSSHPortChoice && active {
+			warnStep()
+			log.Print("⚠️ UFW setup skipped to preserve the existing SSH rules")
 		} else {
 			ufwConfiguredOK = configureUFW(sshPort, stalePort, install3xUI || has3xUI, installTelemtChoice || hasTelemt)
 			if !ufwConfiguredOK {

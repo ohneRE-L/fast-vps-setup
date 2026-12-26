@@ -48,9 +48,9 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/
 <details>
 <summary>Component details</summary>
 
-1. **SSH port.** Accepts ports `1–65535` except the reserved `3`, `443`, `8443`, `9000`, `10443` and `40000`. Works with classic `sshd` / `ssh.service` and `ssh.socket`. Port changes are refused while UFW is active because its existing source and interface restrictions cannot be migrated safely. The SSH configuration and listener are checked, and failures trigger rollback.
-2. **SSH key.** Installs the key for `root` and `SUDO_USER`, then asks you to test it in a second terminal and explicitly confirm successful login before disabling passwords. Keep the original session open. The program also checks the effective SSH configuration; missing connection context leaves existing authentication enabled. After an interrupted run, start the program again to recover unconfirmed key changes. If an authorized keys file has changed, recovery stops and leaves `/var/lib/fast-vps-setup/pending-ssh-keys.json` for administrator review.
-3. **UFW.** Sets `default deny incoming` / `allow outgoing`, prepends the SSH rule, removes the old SSH rule after a port change and adds the rules listed in [Ports and UFW](#ports-and-ufw).
+1. **SSH port.** Accepts ports `1–65535` except the reserved `3`, `443`, `8443`, `9000`, `10443` and `40000`. Works with classic `sshd` / `ssh.service` and `ssh.socket`. With UFW active, the installer [copies supported SSH rules](#ports-and-ufw) and asks you to confirm login on the new port. Failures trigger rollback.
+2. **SSH key.** Installs the key for `root` and `SUDO_USER`, then asks you to test it in a second terminal and explicitly confirm successful login before disabling passwords. Keep the original session open. The program also checks the effective SSH configuration; missing connection context leaves existing authentication enabled. After an interrupted run, start the program again to recover unconfirmed key changes. If an authorized keys file has changed, recovery skips that file, processes the other entries and keeps `/var/lib/fast-vps-setup/pending-ssh-keys.json` for administrator review.
+3. **UFW.** Sets `default deny incoming` and `allow outgoing`, prepends the SSH rule and adds the [service rules](#ports-and-ufw). If UFW is already active and you select option 1, general firewall setup is skipped with a warning to preserve access restrictions.
 4. **3x-ui.** Installs the panel on port `3` with a random login, password and Web Base Path, sets up the `x-ui` command and enables `systemd-timesyncd` for TLS / VLESS / Reality.
 5. **telemt.** Installs telemt on port `8443` and enables `systemd-timesyncd`.
 6. **WARP Watchdog.** Checks `warp-svc` / `warp-cli` on local port `40000` every minute with `/usr/local/bin/warp-watchdog.sh`, a `cron` job under `flock` and weekly `logrotate` for `/var/log/warp-watchdog.log`.
@@ -75,9 +75,21 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ohneRE-L/fast-vps-setup/
 
 ## Ports and UFW
 
+### Changing the SSH port with UFW active
+
+1. Select option 1. The installer checks that the new TCP port is free and copies the original SSH rules in order. It preserves `ALLOW`, `LIMIT`, `DENY`, `REJECT`, IPv4/IPv6, the source address or subnet and the incoming interface. It labels the copies `fast-vps-ssh-…`.
+2. **Keep the original session open.** A temporary `sshd` listens on the new port at the original addresses. Within five minutes, log in on the new port from a second terminal. Enter `yes` in the first terminal only after login succeeds. If you also select option 2, test the new key on the original port first.
+3. The installer switches the main service and verifies SSH. Log in again before closing the original session. **The old UFW rules remain in place** after the old listener stops. Review them before reusing that port.
+
+Migration requires `ss` from `iproute2`, stock UFW `before*` and `after*` files and unambiguous inbound rules with single numeric ports. Profiles (including `OpenSSH`), ranges, all-port rules, destination address restrictions, outbound or routed rules, a busy port or an existing TCP rule for the new port block migration. Provider firewalls and separate nftables/iptables policies remain under administrator control.
+
+On rejection, timeout or error, the installer restores affected SSH configuration and removes its own rules after checking the original port. After a crash, run the installer again. If the crash occurred during SSH configuration changes, the old port cannot be confirmed or the rules have changed, it keeps the rules and `/var/lib/fast-vps-setup/pending-ufw-ssh.json` for administrator review.
+
+### General UFW setup (option 3)
+
 | Port | Protocol | Label | Opened when |
 |---|---|---|---|
-| SSH port | tcp | `SSH` | Always, as the first rule |
+| SSH port | tcp | `SSH` | First rule during general setup |
 | 443 | tcp, udp | `VPN` | 3x-ui or telemt is selected or installed |
 | 3 | tcp | `PANEL` | 3x-ui is set up with public access (choice `2`) |
 | 10443 | tcp | `SUBSCRIPTION` | 3x-ui is selected or installed |

@@ -64,14 +64,18 @@ func syncJournalDir(dir string) error {
 }
 
 func (j *sshKeyJournal) save() error {
-	data, err := json.Marshal(j)
+	return saveSSHJournal(j.dir, sshKeyJournalName, j)
+}
+
+func saveSSHJournal(dir, name string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
 	if len(data) > maxSSHKeyJournalSize {
 		return fmt.Errorf("SSH recovery journal is too large")
 	}
-	f, err := os.CreateTemp(j.dir, ".ssh-key-journal-*")
+	f, err := os.CreateTemp(dir, ".ssh-journal-*")
 	if err != nil {
 		return err
 	}
@@ -92,33 +96,40 @@ func (j *sshKeyJournal) save() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(path, filepath.Join(j.dir, sshKeyJournalName)); err != nil {
+	if err := os.Rename(path, filepath.Join(dir, name)); err != nil {
 		return err
 	}
-	return syncJournalDir(j.dir)
+	return syncJournalDir(dir)
 }
 
-func createSSHKeyJournal(dir string) (*sshKeyJournal, error) {
+func prepareSSHJournal(dir, name string) error {
 	f, err := openJournalDir(dir, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := f.Close(); err != nil {
-		return nil, err
+		return err
 	}
 	// Persist creation of the directory itself before a key can be changed.
 	parent, err := os.Open(filepath.Dir(dir))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	err = parent.Sync()
 	_ = parent.Close()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := os.Lstat(filepath.Join(dir, sshKeyJournalName)); err == nil {
-		return nil, fmt.Errorf("SSH recovery journal already exists")
+	if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+		return fmt.Errorf("SSH recovery journal already exists")
 	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func createSSHKeyJournal(dir string) (*sshKeyJournal, error) {
+	if err := prepareSSHJournal(dir, sshKeyJournalName); err != nil {
 		return nil, err
 	}
 	j := &sshKeyJournal{Version: 1, dir: dir}
@@ -142,57 +153,73 @@ func (j *sshKeyJournal) record(path string, f *os.File, before []byte, addition 
 }
 
 func (j *sshKeyJournal) remove() error {
-	err := os.Remove(filepath.Join(j.dir, sshKeyJournalName))
+	return removeSSHJournal(j.dir, sshKeyJournalName)
+}
+
+func removeSSHJournal(dir, name string) error {
+	err := os.Remove(filepath.Join(dir, name))
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return syncJournalDir(j.dir)
+	return syncJournalDir(dir)
 }
 
-func recoverSSHKeyJournal(dir string) (bool, error) {
+func readSSHJournal(dir, name string) ([]byte, error) {
 	dirFile, err := openJournalDir(dir, false)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer dirFile.Close()
-	fd, err := syscall.Openat(int(dirFile.Fd()), sshKeyJournalName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(dirFile.Fd()), name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), sshKeyJournalName)
+	f := os.NewFile(uintptr(fd), name)
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return false, err
+		return nil, err
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || st.Uid != uint32(os.Geteuid()) {
 		_ = f.Close()
-		return false, fmt.Errorf("unsafe SSH recovery journal")
+		return nil, fmt.Errorf("unsafe SSH recovery journal")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSSHKeyJournalSize+1))
 	_ = f.Close()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(data) > maxSSHKeyJournalSize {
-		return false, fmt.Errorf("SSH recovery journal is too large")
+		return nil, fmt.Errorf("SSH recovery journal is too large")
+	}
+	return data, nil
+}
+
+func recoverSSHKeyJournal(dir string) (bool, error) {
+	data, err := readSSHJournal(dir, sshKeyJournalName)
+	if err != nil || data == nil {
+		return false, err
 	}
 	var j sshKeyJournal
 	if err := json.Unmarshal(data, &j); err != nil || j.Version != 1 {
 		return false, fmt.Errorf("invalid SSH recovery journal: %v", err)
 	}
 	j.dir = dir
+	var failures []error
 	for i := len(j.Entries) - 1; i >= 0; i-- {
 		if err := recoverSSHKeyEntry(j.Entries[i]); err != nil {
-			return false, err
+			failures = append(failures, err)
 		}
+	}
+	if err := errors.Join(failures...); err != nil {
+		return false, err
 	}
 	if err := j.remove(); err != nil {
 		return false, err

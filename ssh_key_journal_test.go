@@ -166,6 +166,44 @@ func TestSSHKeyJournalRejectsConcurrentChanges(t *testing.T) {
 	}
 }
 
+func TestSSHKeyJournalConflictDoesNotBlockOtherUsers(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "journal")
+	j, err := createSSHKeyJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, rootPath, original := makeJournalTestHome(t, base, "root")
+	admin, adminPath, _ := makeJournalTestHome(t, base, "admin")
+	var edits []func(bool) error
+	for _, home := range []string{root, admin} {
+		if err := appendAuthorizedKey(home, os.Getuid(), os.Getgid(), journalTestKey(2), &edits, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := finishSSHKeyEdits(&edits, true); err != nil {
+		t.Fatal(err)
+	}
+	changed := original + journalTestKey(3) + "\n"
+	if err := os.WriteFile(adminPath, []byte(changed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recoverSSHKeyJournal(dir); err == nil || !strings.Contains(err.Error(), adminPath) {
+		t.Fatalf("missing conflict: %v", err)
+	}
+	for path, want := range map[string]string{rootPath: original, adminPath: changed} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("unexpected %s after partial recovery: %q, %v", path, data, err)
+		}
+	}
+	if err := os.WriteFile(adminPath, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := recoverSSHKeyJournal(dir); err != nil || !recovered {
+		t.Fatalf("retry after conflict: %v %v", recovered, err)
+	}
+}
+
 func TestSSHKeyJournalPartialWriteAndConfirmation(t *testing.T) {
 	base := t.TempDir()
 	home, path, original := makeJournalTestHome(t, base, "home")

@@ -12,8 +12,10 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -340,6 +342,229 @@ func checkSSHPortAuthentication(oldPort, newPort string) error {
 	return validateSSHPortAuthentication(before, after, login == "root")
 }
 
+type sshPortInterrupted struct{ signal os.Signal }
+
+func (e *sshPortInterrupted) Error() string {
+	return fmt.Sprintf("SSH port migration interrupted by %v", e.signal)
+}
+
+func sshPortSignalError(signals <-chan os.Signal) error {
+	select {
+	case sig := <-signals:
+		return &sshPortInterrupted{signal: sig}
+	default:
+		return nil
+	}
+}
+
+// Inspect the actual listeners, including systemd-owned sockets. Reject
+// scoped/device-bound addresses that a plain sshd cannot safely reproduce.
+func sshListenerHosts(output, port string, pid int) ([]string, error) {
+	var hosts []string
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		host, actualPort, err := net.SplitHostPort(fields[3])
+		if err != nil || actualPort != port {
+			continue
+		}
+		if len(fields) < 6 {
+			return nil, fmt.Errorf("unknown owner of %s", fields[3])
+		}
+		processes := strings.Join(fields[5:], " ")
+		owners := strings.Count(processes, ",pid=")
+		if pid != 0 {
+			if owners == 0 || strings.Count(processes, fmt.Sprintf(",pid=%d,", pid)) != owners {
+				return nil, fmt.Errorf("unexpected owner of %s", fields[3])
+			}
+		} else if owners == 0 || strings.Count(processes, `("sshd",pid=`)+strings.Count(processes, `("systemd",pid=1,`) != owners {
+			return nil, fmt.Errorf("non-SSH listener on %s", fields[3])
+		}
+		if host == "*" {
+			hosts = append(hosts, "::", "0.0.0.0")
+			continue
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil || addr.Zone() != "" || addr.Is4In6() {
+			return nil, fmt.Errorf("unsupported SSH listener %s", fields[3])
+		}
+		hosts = append(hosts, addr.String())
+	}
+	sort.Strings(hosts)
+	return slices.Compact(hosts), nil
+}
+
+func readSSHListeners() (string, error) {
+	out, err := exec.Command("ss", "-H", "-ltnp").Output()
+	if err != nil {
+		return "", fmt.Errorf("inspect SSH listeners: %w", err)
+	}
+	return string(out), nil
+}
+
+// ListenAddress is additive in sshd_config. Check the exact effective set
+// before spawning the daemon, so a wildcard cannot broaden a socket binding.
+func sshdHosts(dump, port string) ([]string, error) {
+	if err := validateSSHListeners(dump, port); err != nil {
+		return nil, err
+	}
+	var hosts []string
+	for _, line := range strings.Split(dump, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "listenaddress" {
+			continue
+		}
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("unsupported ListenAddress %q", line)
+		}
+		host, _, _ := net.SplitHostPort(fields[1])
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+	return slices.Compact(hosts), nil
+}
+
+type temporarySSHD struct {
+	path        string
+	args, hosts []string
+}
+
+func verifySocketBindings(dump, port string, hosts []string, config string) error {
+	listeners := make([]string, len(hosts))
+	for i, host := range hosts {
+		listeners[i] = net.JoinHostPort(host, port)
+	}
+	want, err := sshSocketConfig(dump, port, listeners, false)
+	if err != nil || want != config {
+		return fmt.Errorf("ssh.socket configuration does not match the original SSH bindings")
+	}
+	return nil
+}
+
+func verifyStandaloneBindings(port string) error {
+	out, err := readSSHListeners()
+	if err != nil {
+		return err
+	}
+	current, err := sshListenerHosts(out, port, 0)
+	if err != nil {
+		return err
+	}
+	dump, err := sshListenerDump(port)
+	if err != nil {
+		return err
+	}
+	hosts, err := sshdHosts(string(dump), port)
+	if err != nil || !slices.Equal(hosts, current) {
+		return fmt.Errorf("standalone sshd would change SSH bindings from %v to %v", current, hosts)
+	}
+	return nil
+}
+
+func planTemporarySSHD(oldPort, port string) (*temporarySSHD, error) {
+	path, err := exec.LookPath("sshd")
+	if err != nil {
+		return nil, fmt.Errorf("find sshd: %w", err)
+	}
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("sshd path must be absolute")
+	}
+	out, err := readSSHListeners()
+	if err != nil {
+		return nil, err
+	}
+	if occupied, err := sshListenerHosts(out, port, 0); err != nil || len(occupied) != 0 {
+		return nil, fmt.Errorf("new SSH port %s is already in use", port)
+	}
+	hosts, err := sshListenerHosts(out, oldPort, 0)
+	if err != nil || len(hosts) == 0 {
+		return nil, fmt.Errorf("cannot determine original SSH listeners on %s: %v", oldPort, err)
+	}
+	socket, err := sshSocketInUse()
+	if err != nil {
+		return nil, err
+	}
+	if socket {
+		bind, err := exec.Command("systemctl", "show", "-p", "BindToDevice", "--value", "ssh.socket").Output()
+		if err != nil || strings.TrimSpace(string(bind)) != "" {
+			return nil, fmt.Errorf("cannot safely duplicate ssh.socket device binding")
+		}
+		dump, err := sshListenerDump(oldPort)
+		if err != nil {
+			return nil, err
+		}
+		config, err := currentSSHSocketConfig(string(dump), oldPort)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifySocketBindings(string(dump), oldPort, hosts, config); err != nil {
+			return nil, err
+		}
+	} else if err := verifyStandaloneBindings(oldPort); err != nil {
+		return nil, err
+	}
+	args := []string{"-p", port, "-o", "PidFile=none"}
+	for _, host := range hosts {
+		args = append(args, "-o", "ListenAddress="+net.JoinHostPort(host, port))
+	}
+	spec, err := sshConnectionSpec("root", port, os.Getenv("SSH_CONNECTION"))
+	if err != nil {
+		return nil, err
+	}
+	dump, err := exec.Command(path, append([]string{"-T", "-C", spec}, args...)...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("check temporary sshd configuration: %w", err)
+	}
+	effective, err := sshdHosts(string(dump), port)
+	if err != nil || !slices.Equal(effective, hosts) {
+		return nil, fmt.Errorf("temporary sshd addresses %v do not match %v: %v", effective, hosts, err)
+	}
+	return &temporarySSHD{path: path, args: args, hosts: hosts}, nil
+}
+
+func startTemporarySSHD(port string, plan *temporarySSHD) (func() error, error) {
+	cmd := exec.Command(plan.path, append([]string{"-D", "-e"}, plan.args...)...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start temporary SSH listener: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	stop := func() error {
+		select {
+		case err := <-done:
+			return fmt.Errorf("temporary SSH listener exited early: %v", err)
+		default:
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			<-done
+			return err
+		}
+		err := <-done
+		var exitErr *exec.ExitError
+		if err != nil && (!errors.As(err, &exitErr) || !exitErr.ProcessState.Sys().(syscall.WaitStatus).Signaled()) {
+			return err
+		}
+		return nil
+	}
+	if err := verifySSHPort(port); err != nil {
+		_ = stop()
+		return nil, fmt.Errorf("temporary SSH listener failed: %w", err)
+	}
+	out, err := readSSHListeners()
+	if err != nil {
+		return nil, errors.Join(err, stop())
+	}
+	got, err := sshListenerHosts(out, port, cmd.Process.Pid)
+	if err != nil || !slices.Equal(got, plan.hosts) {
+		return nil, errors.Join(fmt.Errorf("cannot verify temporary SSH listener ownership or bindings: %v", err), stop())
+	}
+	return stop, nil
+}
+
 func finishSSHKeyEdits(edits *[]func(bool) error, commit bool) error {
 	var failures []error
 	for i := len(*edits) - 1; i >= 0; i-- {
@@ -417,49 +642,141 @@ func writeManagedSSHSocketConfig(rb *fileRollback, path, body string) error {
 	return rb.WriteFile(path, []byte(sshManagedMarker+body), 0644)
 }
 
-func applySSHPort(port, prevPort, key string) error {
-	var keyEdits []func(bool) error
-	committed := false
-	defer func() { finishSSHKeyEdits(&keyEdits, committed) }()
-	// An automatic unrestricted allow could override a source-restricted policy.
-	// UFW rules are left untouched; require the administrator to configure the
-	// destination port explicitly before attempting a migration.
-	ufwCmd := exec.Command("ufw", "status")
-	ufwCmd.Env = append(os.Environ(), "LC_ALL=C")
-	status, ufwErr := ufwCmd.Output()
-	if ufwErr != nil && !errors.Is(ufwErr, exec.ErrNotFound) {
-		return fmt.Errorf("cannot check UFW status: %w", ufwErr)
+func verifyOriginalSSHPort(port string) error {
+	if getCurrentSSHPort() != port {
+		return fmt.Errorf("original SSH listener on %s cannot be confirmed", port)
 	}
-	if ufwErr == nil && !strings.Contains(string(status), "Status: active") && !strings.Contains(string(status), "Status: inactive") {
-		return fmt.Errorf("cannot determine UFW status")
+	return verifySSHPort(port)
+}
+
+func applySSHPort(port, prevPort, key string, confirmPort ...func(string, <-chan os.Signal) (bool, error)) (resultErr error) {
+	var signals chan os.Signal
+	var ufwTx *ufwSSHTransaction
+	var temporary *temporarySSHD
+	active, err := isUFWActive()
+	if err != nil {
+		return err
 	}
-	if strings.Contains(string(status), "Status: active") && port != prevPort {
-		return fmt.Errorf("cannot safely migrate active UFW rules automatically; preserve the firewall policy and change the port manually")
+	if active && port != prevPort {
+		if len(confirmPort) == 0 || confirmPort[0] == nil {
+			return fmt.Errorf("UFW SSH migration requires confirmation from a second session")
+		}
+		signals = make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer signal.Stop(signals)
+		defer func() {
+			if resultErr != nil {
+				resultErr = errors.Join(resultErr, sshPortSignalError(signals))
+			}
+		}()
+		if err := checkUFWFramework("/etc/ufw", "/usr/share/ufw"); err != nil {
+			return err
+		}
+		ufwTx, err = beginUFWSSHTransaction(systemUFWSSHBackend(), prevPort, port)
+		if err != nil {
+			return fmt.Errorf("cannot safely migrate UFW SSH rules: %w", err)
+		}
 	}
 	// Compare original policies before making the intentional key changes.
 	if err := checkSSHPortAuthentication(prevPort, port); err != nil {
 		return fmt.Errorf("cannot confirm SSH authentication on port %s: %w", port, err)
+	}
+	var rb fileRollback
+	var keyEdits []func(bool) error
+	var restartOnFailure func() error
+	journaled := false
+	committed := false
+	defer func() {
+		if committed {
+			finishSSHKeyEdits(&keyEdits, true)
+			return
+		}
+		fileErr := rb.Rollback()
+		resultErr = errors.Join(resultErr, fileErr, finishSSHKeyEdits(&keyEdits, false))
+		if fileErr == nil && restartOnFailure != nil {
+			if err := restartOnFailure(); err != nil {
+				fileErr = fmt.Errorf("restart original SSH service: %w", err)
+			} else if !journaled {
+				if err := verifySSHPort(prevPort); err != nil {
+					fileErr = fmt.Errorf("verify original SSH port: %w", err)
+				}
+			}
+			resultErr = errors.Join(resultErr, fileErr)
+		}
+		if journaled {
+			if fileErr == nil {
+				fileErr = verifyOriginalSSHPort(prevPort)
+			}
+			if fileErr != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("keeping UFW rules and recovery journal because original SSH access is uncertain: %w", fileErr))
+				return
+			}
+			if ufwTx.EditingSSH {
+				resultErr = errors.Join(resultErr, ufwTx.markEditingSSH(sshKeyJournalDir, false))
+			}
+			if err := ufwTx.rollback(); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("UFW rollback failed, recovery journal retained: %w", err))
+			} else {
+				resultErr = errors.Join(resultErr, removeSSHJournal(sshKeyJournalDir, ufwSSHJournalName))
+			}
+		}
+	}()
+	if ufwTx != nil {
+		temporary, err = planTemporarySSHD(prevPort, port)
+		if err != nil {
+			return err
+		}
+		if err := verifyOriginalSSHPort(prevPort); err != nil {
+			return err
+		}
+		if err := sshPortSignalError(signals); err != nil {
+			return err
+		}
+		if err := ufwTx.save(sshKeyJournalDir); err != nil {
+			return fmt.Errorf("record UFW migration: %w", err)
+		}
+		journaled = true
+		if err := ufwTx.apply(); err != nil {
+			return fmt.Errorf("cannot prepare UFW rules: %w", err)
+		}
+		if err := sshPortSignalError(signals); err != nil {
+			return err
+		}
+		stopTemporary, err := startTemporarySSHD(port, temporary)
+		if err != nil {
+			return err
+		}
+		confirmed, confirmErr := confirmPort[0](port, signals)
+		stopErr := stopTemporary()
+		if confirmErr != nil || !confirmed || stopErr != nil {
+			return errors.Join(fmt.Errorf("SSH login on new port was not confirmed"), confirmErr, stopErr)
+		}
+		if err := ufwTx.check(len(ufwTx.planned)); err != nil {
+			return err
+		}
+		if err := sshPortSignalError(signals); err != nil {
+			return err
+		}
+		if err := ufwTx.markEditingSSH(sshKeyJournalDir, true); err != nil {
+			return fmt.Errorf("record SSH configuration change: %w", err)
+		}
 	}
 	prevMainCfg, mainCfgErr := os.ReadFile("/etc/ssh/sshd_config")
 	useDropIn := mainCfgErr != nil || hasActiveSSHDInclude(string(prevMainCfg))
 
 	dropInPath := "/etc/ssh/sshd_config.d/00-fast-vps-port.conf"
 
-	var rb fileRollback
-
 	if useDropIn {
 		if err := os.MkdirAll("/etc/ssh/sshd_config.d", 0755); err != nil {
 			return fmt.Errorf("failed to create /etc/ssh/sshd_config.d: %w", err)
 		}
 		if err := writeManagedSSHConfig(&rb, dropInPath, "Port "+port+"\n"); err != nil {
-			restoreSSHFiles(&rb)
 			return fmt.Errorf("failed to write %s: %w", dropInPath, err)
 		}
 
 		if mainCfgErr == nil {
 			if newCfg, changed := commentActivePorts(string(prevMainCfg)); changed {
 				if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
-					restoreSSHFiles(&rb)
 					return fmt.Errorf("failed to comment out old Port in /etc/ssh/sshd_config: %w", err)
 				}
 			}
@@ -471,7 +788,6 @@ func applySSHPort(port, prevPort, key string) error {
 					if dData, err := os.ReadFile(p); err == nil {
 						if updatedDropIn, changed := commentActivePorts(string(dData)); changed {
 							if err := rb.WriteFile(p, []byte(updatedDropIn), 0644); err != nil {
-								restoreSSHFiles(&rb)
 								return fmt.Errorf("failed to comment out old Port in %s: %w", p, err)
 							}
 						}
@@ -484,45 +800,50 @@ func applySSHPort(port, prevPort, key string) error {
 		newCfg := updateSSHDConfigPort(cfgStr, port)
 		if newCfg != cfgStr {
 			if err := rb.WriteFile("/etc/ssh/sshd_config", []byte(newCfg), 0644); err != nil {
-				restoreSSHFiles(&rb)
 				return fmt.Errorf("failed to write /etc/ssh/sshd_config: %w", err)
 			}
 		}
 	}
 
-	// Validate syntax (sshd -t) and effective port (sshd -T) before touching UFW or restarting daemons
+	if err := sshPortSignalError(signals); err != nil {
+		return err
+	}
+	// Validate the installed configuration before restarting the main service.
 	_ = os.MkdirAll("/run/sshd", 0755)
 	if out, err := exec.Command("sshd", "-t").CombinedOutput(); err != nil {
-		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -t failed, reverting changes: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	outT, err := sshListenerDump(port)
 	if err != nil {
-		restoreSSHFiles(&rb)
 		return fmt.Errorf("sshd -T verification failed, reverting changes: %w", err)
 	}
 	if err := validateSSHListeners(string(outT), port); err != nil {
-		restoreSSHFiles(&rb)
 		return err
 	}
 
 	socket, err := sshSocketInUse()
 	if err != nil {
-		restoreSSHFiles(&rb)
 		return fmt.Errorf("cannot determine ssh.socket state: %w", err)
 	}
 	var socketConfig string
 	if socket {
 		socketConfig, err = currentSSHSocketConfig(string(outT), port)
 		if err != nil {
-			restoreSSHFiles(&rb)
 			return err
 		}
 	}
 
+	if temporary != nil {
+		if socket {
+			if err := verifySocketBindings(string(outT), port, temporary.hosts, socketConfig); err != nil {
+				return err
+			}
+		} else if hosts, err := sshdHosts(string(outT), port); err != nil || !slices.Equal(hosts, temporary.hosts) {
+			return fmt.Errorf("sshd would change the original SSH bindings")
+		}
+	}
 	if key != "" {
 		if _, err := prepareSSHKey(key, port, &rb, &keyEdits, true, false); err != nil {
-			restoreSSHFiles(&rb)
 			return err
 		}
 	}
@@ -530,12 +851,10 @@ func applySSHPort(port, prevPort, key string) error {
 	activeUnit := ""
 	if socket {
 		if active, err := isServiceActive("ssh"); err != nil {
-			restoreSSHFiles(&rb)
 			return fmt.Errorf("cannot determine ssh service state: %w", err)
 		} else if active {
 			activeUnit = "ssh"
 		} else if active, err := isServiceActive("sshd"); err != nil {
-			restoreSSHFiles(&rb)
 			return fmt.Errorf("cannot determine sshd service state: %w", err)
 		} else if active {
 			activeUnit = "sshd"
@@ -556,37 +875,25 @@ func applySSHPort(port, prevPort, key string) error {
 		return run("systemctl", "restart", "ssh.socket")
 	}
 
-	rollback := func(restartNeeded bool) {
-		restored := restoreSSHFiles(&rb)
-		finishSSHKeyEdits(&keyEdits, false)
-		if restartNeeded && restored {
-			if err := restart(); err != nil {
-				log.Printf("❌ Failed to restart SSH during rollback: %v\n", err)
-				return
-			}
-			if prevPort != "" {
-				if err := verifySSHPort(prevPort); err != nil {
-					log.Printf("❌ SSH rollback verification failed: %v\n", err)
-					return
-				}
-			}
-		}
-	}
 	if socket {
 		const dir = "/etc/systemd/system/ssh.socket.d"
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			rollback(false)
 			return err
 		}
 		// Override earlier ListenStream directives without deleting administrator drop-ins.
 		if err := writeManagedSSHSocketConfig(&rb, dir+"/zz-fast-vps-port.conf", socketConfig); err != nil {
-			rollback(false)
 			return err
 		}
 	}
+	if err := sshPortSignalError(signals); err != nil {
+		return err
+	}
+	restartOnFailure = restart
 	if err := restart(); err != nil {
-		rollback(true)
 		return fmt.Errorf("SSH restart failed: %w", err)
+	}
+	if err := sshPortSignalError(signals); err != nil {
+		return err
 	}
 	if socket {
 		listen, err := exec.Command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket").Output()
@@ -600,15 +907,35 @@ func applySSHPort(port, prevPort, key string) error {
 		active, activeErr := isServiceActive("ssh.socket")
 		if err != nil || parseErr != nil || configErr != nil || !validPorts ||
 			effectiveConfig != socketConfig || activeErr != nil || !active {
-			rollback(true)
 			return fmt.Errorf("ssh.socket did not confirm port %s", port)
 		}
 	}
 	if err := verifySSHPort(port); err != nil {
-		rollback(true)
 		return err
 	}
-
+	if ufwTx != nil {
+		out, err := readSSHListeners()
+		if err != nil {
+			return err
+		}
+		got, err := sshListenerHosts(out, port, 0)
+		if err != nil || !slices.Equal(got, temporary.hosts) {
+			return fmt.Errorf("final SSH bindings differ from original listeners: %v", err)
+		}
+		if old, err := sshListenerHosts(out, prevPort, 0); err != nil || len(old) != 0 {
+			return fmt.Errorf("old SSH port %s still has a listener", prevPort)
+		}
+		if err := ufwTx.check(len(ufwTx.planned)); err != nil {
+			return err
+		}
+		if err := sshPortSignalError(signals); err != nil {
+			return err
+		}
+		if err := removeSSHJournal(sshKeyJournalDir, ufwSSHJournalName); err != nil {
+			return err
+		}
+		log.Printf("SSH migrated to port %s. Original UFW rules for %s retained / Старые правила UFW для порта %s сохранены.", port, prevPort, prevPort)
+	}
 	committed = true
 	return nil
 }
